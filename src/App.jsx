@@ -141,6 +141,22 @@ const CATEGORY_TO_TMDB_GENRE = {
   Akcja: { movie: 28, tv: 10759 }
 };
 
+const COUNTRIES = [
+  { code: 'Wszystkie', label: 'Dowolny kraj' },
+  { code: 'PL', label: 'Polska' },
+  { code: 'US', label: 'USA' },
+  { code: 'GB', label: 'Wielka Brytania' },
+  { code: 'ES', label: 'Hiszpania' },
+  { code: 'FR', label: 'Francja' },
+  { code: 'DE', label: 'Niemcy' },
+  { code: 'KR', label: 'Korea Płd.' },
+  { code: 'JP', label: 'Japonia' },
+  { code: 'SE', label: 'Szwecja' },
+  { code: 'DK', label: 'Dania' },
+  { code: 'NO', label: 'Norwegia' },
+  { code: 'IT', label: 'Włochy' }
+];
+
 function mapGenre(genres = []) {
   for (const g of genres) {
     const id = typeof g === 'object' ? g.id : g;
@@ -415,7 +431,7 @@ async function checkNewSeasonWithTMDB(series) {
   };
 }
 
-async function getTMDBRecommendations({ seriesList, moviesList, recType, recCategory }) {
+async function getTMDBRecommendations({ seriesList, moviesList, recType, recCategory, recCountry }) {
   const apiKey = import.meta.env.VITE_TMDB_API_KEY;
   if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY w ustawieniach Vercel.');
 
@@ -426,20 +442,37 @@ async function getTMDBRecommendations({ seriesList, moviesList, recType, recCate
     [...seriesList, ...moviesList].map((x) => x.tmdbId).filter(Boolean)
   );
 
-  // Jeśli użytkownik wybrał konkretny gatunek -> TMDB Discover
-  if (recCategory && recCategory !== 'Wszystkie' && CATEGORY_TO_TMDB_GENRE[recCategory]) {
+  const hasCategory = recCategory && recCategory !== 'Wszystkie' && CATEGORY_TO_TMDB_GENRE[recCategory];
+  const hasCountry = recCountry && recCountry !== 'Wszystkie';
+
+  // Jeśli użytkownik wybrał konkretny gatunek lub kraj -> TMDB Discover
+  if (hasCategory || hasCountry) {
     const types = recType === 'Serial' ? ['tv'] : recType === 'Film' ? ['movie'] : ['movie', 'tv'];
     const collected = [];
+    const countryLabel = COUNTRIES.find((c) => c.code === recCountry)?.label || recCountry;
+
+    // Dla Polski i mniejszych rynków obniżamy próg głosów, żeby pokazać więcej seriali
+    const minVotes = hasCountry && recCountry !== 'US' ? 10 : 120;
+    const minRating = hasCountry && recCountry !== 'US' ? 6.0 : 7.0;
 
     for (const mediaType of types) {
-      const genreId = CATEGORY_TO_TMDB_GENRE[recCategory][mediaType];
-      const url = `${TMDB_BASE}/discover/${mediaType}?api_key=${apiKey}&language=pl-PL&sort_by=popularity.desc&vote_average.gte=7&vote_count.gte=150&with_genres=${genreId}`;
+      let url = `${TMDB_BASE}/discover/${mediaType}?api_key=${apiKey}&language=pl-PL&sort_by=popularity.desc&vote_average.gte=${minRating}&vote_count.gte=${minVotes}`;
+      if (hasCategory) {
+        url += `&with_genres=${CATEGORY_TO_TMDB_GENRE[recCategory][mediaType]}`;
+      }
+      if (hasCountry) {
+        url += `&with_origin_country=${recCountry}`;
+      }
+
       const res = await fetch(url);
       if (!res.ok) continue;
       const data = await res.json();
       (data.results || []).forEach((item) => {
         const title = item.title || item.name;
         if (!title || existingIds.has(item.id) || existingTitles.has(title.toLowerCase())) return;
+        const reasonParts = [];
+        if (hasCountry) reasonParts.push(countryLabel);
+        if (hasCategory) reasonParts.push(recCategory);
         collected.push({
           tmdbId: item.id,
           mediaType,
@@ -447,9 +480,9 @@ async function getTMDBRecommendations({ seriesList, moviesList, recType, recCate
           title,
           releaseYear: (item.release_date || item.first_air_date || '').slice(0, 4),
           posterUrl: item.poster_path ? `${TMDB_IMG}${item.poster_path}` : '',
-          overview: item.overview || 'Popularna produkcja w wybranym gatunku.',
+          overview: item.overview || 'Popularna produkcja pasująca do wybranych filtrów.',
           voteAverage: item.vote_average ? Number(item.vote_average.toFixed(1)) : 0,
-          reason: `Wysoko oceniany tytuł z gatunku ${recCategory}`
+          reason: `Polecane: ${reasonParts.join(' • ')}`
         });
       });
     }
@@ -588,6 +621,7 @@ export default function App() {
   // Wieczór: Rekomendacje TMDB + losowanie
   const [recType, setRecType] = useState('Wszystkie');
   const [recCategory, setRecCategory] = useState('Wszystkie');
+  const [recCountry, setRecCountry] = useState('Wszystkie');
   const [recLoading, setRecLoading] = useState(false);
   const [recResults, setRecResults] = useState([]);
   const [recError, setRecError] = useState('');
@@ -1037,7 +1071,8 @@ export default function App() {
         seriesList,
         moviesList,
         recType,
-        recCategory
+        recCategory,
+        recCountry
       });
       if (recs.length === 0) {
         setRecError('Nie znaleziono nowych propozycji. Zmień filtry lub dodaj więcej tytułów.');
@@ -1971,11 +2006,11 @@ export default function App() {
                 <h2 className="text-lg font-bold">Co dziś obejrzeć? (TMDB)</h2>
               </div>
               <p className="text-xs text-slate-400">
-                Pobiera polecane tytuły bezpośrednio z bazy TMDB na podstawie Twoich najwyżej ocenionych filmów i seriali — bez limitów AI.
+                Pobiera polecane tytuły bezpośrednio z bazy TMDB na podstawie Twoich najwyżej ocenionych filmów i seriali lub wybranych filtrów — bez limitów AI.
               </p>
 
               <form onSubmit={handleGetRecommendations} className="space-y-3">
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="text-[11px] text-slate-400 mb-1 block">Typ</label>
                     <select value={recType} onChange={(e) => setRecType(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
@@ -1987,8 +2022,14 @@ export default function App() {
                   <div>
                     <label className="text-[11px] text-slate-400 mb-1 block">Gatunek</label>
                     <select value={recCategory} onChange={(e) => setRecCategory(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
-                      <option value="Wszystkie">Na podstawie moich ocen</option>
+                      <option value="Wszystkie">Wg moich ocen / dowolny</option>
                       {Object.keys(CATEGORY_TO_TMDB_GENRE).map((c) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">Kraj</label>
+                    <select value={recCountry} onChange={(e) => setRecCountry(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                      {COUNTRIES.map((c) => <option key={c.code} value={c.code}>{c.label}</option>)}
                     </select>
                   </div>
                 </div>
