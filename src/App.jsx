@@ -131,6 +131,16 @@ const GENRE_MAP = {
   10759: 'Akcja'
 };
 
+const CATEGORY_TO_TMDB_GENRE = {
+  Kryminał: { movie: 80, tv: 80 },
+  Dramat: { movie: 18, tv: 18 },
+  Komedia: { movie: 35, tv: 35 },
+  Dokument: { movie: 99, tv: 99 },
+  Thriller: { movie: 53, tv: 9648 },
+  'Sci-Fi': { movie: 878, tv: 10765 },
+  Akcja: { movie: 28, tv: 10759 }
+};
+
 function mapGenre(genres = []) {
   for (const g of genres) {
     const id = typeof g === 'object' ? g.id : g;
@@ -249,7 +259,7 @@ function formatHours(minutes) {
   return hrs < 10 ? hrs.toFixed(1) : Math.round(hrs).toString();
 }
 
-// --- TMDB API (PLAKATY, ZWIASTUNY, ODCINKI) ---
+// --- TMDB API (PLAKATY, ZWIASTUNY, ODCINKI, REKOMENDACJE, NOWE SEZONY) ---
 async function searchTMDB(query) {
   const apiKey = import.meta.env.VITE_TMDB_API_KEY;
   if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY w ustawieniach Vercel.');
@@ -293,9 +303,9 @@ async function getTMDBDetails(tmdbId, mediaType) {
     }
   }
   const trailer =
-    videos.find((v) => v.site === 'Play' && v.type === 'Trailer') ||
-    videos.find((v) => v.site === 'Play');
-  const trailerUrl = trailer ? `https://www.Play.com/watch?v=${trailer.key}` : '';
+    videos.find((v) => v.site === 'YouTube' && v.type === 'Trailer') ||
+    videos.find((v) => v.site === 'YouTube');
+  const trailerUrl = trailer ? `https://www.youtube.com/watch?v=${trailer.key}` : '';
 
   const plProviders = d['watch/providers']?.results?.PL?.flatrate || [];
   const providerNames = plProviders.map((p) => p.provider_name.toLowerCase());
@@ -358,144 +368,178 @@ async function getTMDBDetails(tmdbId, mediaType) {
   };
 }
 
-// --- GEMINI API: AUTO-DISCOVERY + SMART FALLBACK ---
-let cachedGeminiModels = null;
+async function checkNewSeasonWithTMDB(series) {
+  const apiKey = import.meta.env.VITE_TMDB_API_KEY;
+  if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY.');
 
-async function getAvailableGeminiModels(apiKey) {
-  if (cachedGeminiModels && cachedGeminiModels.length > 0) return cachedGeminiModels;
-
-  try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-
-    const valid = (data.models || [])
-      .filter(
-        (m) =>
-          m.supportedGenerationMethods?.includes('generateContent') &&
-          m.name.includes('gemini') &&
-          !m.name.includes('embedding') &&
-          !m.name.includes('tts') &&
-          !m.name.includes('image') &&
-          !m.name.includes('vision')
-      )
-      .map((m) => m.name.replace('models/', ''));
-
-    valid.sort((a, b) => {
-      const score = (name) => {
-        let s = 0;
-        if (name.includes('flash')) s += 100;
-        if (name.includes('3.')) s += 50;
-        else if (name.includes('2.5')) s += 40;
-        else if (name.includes('2.0')) s += 30;
-        else if (name.includes('1.5')) s += 20;
-        if (name.includes('lite')) s -= 5;
-        return s;
-      };
-      return score(b) - score(a);
-    });
-
-    if (valid.length > 0) {
-      cachedGeminiModels = valid;
-      return cachedGeminiModels;
-    }
-  } catch (err) {
-    console.warn('Fallback listy modeli Gemini:', err);
+  let tmdbId = series.tmdbId;
+  if (!tmdbId) {
+    const cleanTitle = series.title.replace(/\s+s\d+$/i, '').trim();
+    const results = await searchTMDB(cleanTitle);
+    const match = results.find((r) => r.mediaType === 'tv');
+    if (!match) throw new Error('Nie znaleziono tego serialu w bazie TMDB.');
+    tmdbId = match.tmdbId;
   }
 
-  return ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
-}
+  const res = await fetch(`${TMDB_BASE}/tv/${tmdbId}?api_key=${apiKey}&language=pl-PL`);
+  if (!res.ok) throw new Error(`Błąd TMDB (${res.status})`);
+  const d = await res.json();
 
-async function callGeminiSmart(userPrompt, systemInstructionText) {
-  const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-  if (!apiKey) throw new Error('Brak klucza VITE_GEMINI_API_KEY w ustawieniach Vercel.');
+  const statusMap = {
+    'Returning Series': 'Serial jest kontynuowany (kolejne odcinki / sezon w drodze)',
+    'In Production': 'Nowy sezon jest obecnie w produkcji',
+    Planned: 'Zaplanowano kontynuację serialu',
+    Ended: 'Serial został zakończony',
+    Canceled: 'Serial został anulowany'
+  };
 
-  const models = await getAvailableGeminiModels(apiKey);
+  const nextEp = d.next_episode_to_air;
+  const lastEp = d.last_episode_to_air;
+  const hasUpdate = Boolean(nextEp) || ['Returning Series', 'In Production', 'Planned'].includes(d.status);
 
-  for (const model of models) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-    const payloads = [
-      {
-        contents: [{ parts: [{ text: userPrompt }] }],
-        tools: [{ google_search: {} }],
-        systemInstruction: { parts: [{ text: systemInstructionText }] }
-      },
-      {
-        contents: [{ parts: [{ text: `${systemInstructionText}\n\n${userPrompt}` }] }]
-      }
-    ];
-
-    for (const body of payloads) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        });
-        if (res.status === 404 || res.status === 429) break;
-        if (!res.ok) continue;
-
-        const data = await res.json();
-        const text =
-          data?.candidates?.[0]?.content?.parts
-            ?.map((p) => p.text || '')
-            .join('')
-            .trim() || '';
-        if (text) return text;
-      } catch (err) {
-        console.warn(`Błąd sieci dla modelu ${model}:`, err);
-      }
-    }
+  let details = `Liczba sezonów w TMDB: ${d.number_of_seasons || 1}. `;
+  if (nextEp) {
+    details += `Najbliższy odcinek: S${nextEp.season_number}E${nextEp.episode_number} („${nextEp.name || 'Bez tytułu'}”).`;
+  } else if (lastEp) {
+    details += `Ostatni wyemitowany odcinek: S${lastEp.season_number}E${lastEp.episode_number} (${lastEp.air_date || 'brak daty'}).`;
   }
 
-  throw new Error('Żaden z dostępnych modeli Gemini nie odpowiedział poprawnie.');
+  return {
+    hasUpdate,
+    headline: statusMap[d.status] || `Status: ${d.status || 'Nieznany'}`,
+    details,
+    releaseDate: nextEp?.air_date || '',
+    suggestedPlannerTitle: nextEp
+      ? `${series.title} — S${nextEp.season_number}E${nextEp.episode_number}`
+      : `${series.title} — nowy sezon`
+  };
 }
 
-async function checkNewSeasonWithAI(title) {
-  const systemInstruction = `Sprawdź aktualny status kontynuacji serialu "${title}" (dzisiejsza data to ${TODAY_ISO}). Zwróć WYŁĄCZNIE poprawny obiekt JSON bez żadnego dodatkowego tekstu:
-{
-  "hasUpdate": true lub false,
-  "headline": "Krótki nagłówek po polsku (np. Potwierdzony sezon 3 / Brak informacji o nowym sezonie)",
-  "details": "1-2 zdania wyjaśnienia po polsku",
-  "releaseDate": "YYYY-MM-DD jeśli znana przybliżona lub dokładna przyszła data, w przeciwnym razie pusty string",
-  "suggestedPlannerTitle": "Np. ${title} — premiera nowego sezonu"
-}`;
+async function getTMDBRecommendations({ seriesList, moviesList, recType, recCategory }) {
+  const apiKey = import.meta.env.VITE_TMDB_API_KEY;
+  if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY w ustawieniach Vercel.');
 
-  const rawText = await callGeminiSmart(
-    `Sprawdź czy serial "${title}" ma nowy sezon albo kiedy będzie jego premiera.`,
-    systemInstruction
+  const existingTitles = new Set(
+    [...seriesList, ...moviesList].map((x) => x.title.toLowerCase().trim())
   );
-  const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) throw new Error('Nie udało się odczytać odpowiedzi AI.');
-  return JSON.parse(jsonMatch[0]);
-}
+  const existingIds = new Set(
+    [...seriesList, ...moviesList].map((x) => x.tmdbId).filter(Boolean)
+  );
 
-async function getAIRecommendations({ favorites, mood, maxMinutes, platform }) {
-  const favText =
-    favorites.length > 0
-      ? favorites.map((f) => `${f.title} (${f.rating}/10, ${f.category})`).join(', ')
-      : 'brak ocenionych';
+  // Jeśli użytkownik wybrał konkretny gatunek -> TMDB Discover
+  if (recCategory && recCategory !== 'Wszystkie' && CATEGORY_TO_TMDB_GENRE[recCategory]) {
+    const types = recType === 'Serial' ? ['tv'] : recType === 'Film' ? ['movie'] : ['movie', 'tv'];
+    const collected = [];
 
-  const systemInstruction = `Jesteś doradcą filmowo-serialowym. Zaproponuj dokładnie 3 trafione tytuły (filmy lub seriale) dopasowane do gustu użytkownika i preferencji na dzisiejszy wieczór. Zwróć WYŁĄCZNIE poprawną tablicę JSON (bez markdown):
-[
-  {
-    "title": "Tytuł",
-    "type": "Serial" lub "Film",
-    "platform": "Platforma (np. Netflix, HBO Max, CANAL+, Prime Video, Disney+, Apple TV+)",
-    "duration": "np. 45 min/odc. lub 115 min",
-    "reason": "1-2 zdania dlaczego to idealny wybór na dziś po polsku"
+    for (const mediaType of types) {
+      const genreId = CATEGORY_TO_TMDB_GENRE[recCategory][mediaType];
+      const url = `${TMDB_BASE}/discover/${mediaType}?api_key=${apiKey}&language=pl-PL&sort_by=popularity.desc&vote_average.gte=7&vote_count.gte=150&with_genres=${genreId}`;
+      const res = await fetch(url);
+      if (!res.ok) continue;
+      const data = await res.json();
+      (data.results || []).forEach((item) => {
+        const title = item.title || item.name;
+        if (!title || existingIds.has(item.id) || existingTitles.has(title.toLowerCase())) return;
+        collected.push({
+          tmdbId: item.id,
+          mediaType,
+          type: mediaType === 'tv' ? 'Serial' : 'Film',
+          title,
+          releaseYear: (item.release_date || item.first_air_date || '').slice(0, 4),
+          posterUrl: item.poster_path ? `${TMDB_IMG}${item.poster_path}` : '',
+          overview: item.overview || 'Popularna produkcja w wybranym gatunku.',
+          voteAverage: item.vote_average ? Number(item.vote_average.toFixed(1)) : 0,
+          reason: `Wysoko oceniany tytuł z gatunku ${recCategory}`
+        });
+      });
+    }
+
+    return collected.sort(() => Math.random() - 0.5).slice(0, 6);
   }
-]`;
 
-  const prompt = `Ulubione tytuły użytkownika: ${favText}.
-Preferencja / nastrój na dziś: "${mood || 'coś wciągającego'}".
-Preferowana platforma: ${platform === 'Wszystkie' ? 'dowolna popularna w Polsce' : platform}.
-Dostępny czas: ${maxMinutes ? `maksymalnie około ${maxMinutes} minut` : 'dowolny'}.`;
+  // W przeciwnym razie: rekomendacje na podstawie Twoich ulubionych z biblioteki
+  const libraryPool = [
+    ...seriesList.map((s) => ({ ...s, mediaType: 'tv' })),
+    ...moviesList.map((m) => ({ ...m, mediaType: 'movie' }))
+  ].filter((item) => {
+    if (recType === 'Serial') return item.mediaType === 'tv';
+    if (recType === 'Film') return item.mediaType === 'movie';
+    return true;
+  });
 
-  const rawText = await callGeminiSmart(prompt, systemInstruction);
-  const jsonMatch = rawText.match(/\[[\s\S]*\]/);
-  if (!jsonMatch) throw new Error('Nie udało się odczytać rekomendacji AI.');
-  return JSON.parse(jsonMatch[0]);
+  // Sortujemy od najwyżej ocenionych
+  const sortedSeeds = [...libraryPool].sort((a, b) => (b.rating || 0) - (a.rating || 0));
+  const seeds = sortedSeeds.slice(0, 3);
+
+  const collectedMap = new Map();
+
+  for (const seed of seeds) {
+    let seedId = seed.tmdbId;
+    if (!seedId) {
+      const cleanTitle = seed.title.replace(/\s+s\d+$/i, '').trim();
+      const found = await searchTMDB(cleanTitle);
+      const match = found.find((f) => f.mediaType === seed.mediaType) || found[0];
+      if (match) seedId = match.tmdbId;
+    }
+    if (!seedId) continue;
+
+    // Najpierw /recommendations, a jeśli pusto to /similar
+    let res = await fetch(`${TMDB_BASE}/${seed.mediaType}/${seedId}/recommendations?api_key=${apiKey}&language=pl-PL`);
+    let data = res.ok ? await res.json() : { results: [] };
+    if (!data.results || data.results.length === 0) {
+      res = await fetch(`${TMDB_BASE}/${seed.mediaType}/${seedId}/similar?api_key=${apiKey}&language=pl-PL`);
+      data = res.ok ? await res.json() : { results: [] };
+    }
+
+    (data.results || []).slice(0, 6).forEach((item) => {
+      const title = item.title || item.name;
+      const key = `${seed.mediaType}_${item.id}`;
+      if (!title || existingIds.has(item.id) || existingTitles.has(title.toLowerCase()) || collectedMap.has(key)) return;
+      collectedMap.set(key, {
+        tmdbId: item.id,
+        mediaType: seed.mediaType,
+        type: seed.mediaType === 'tv' ? 'Serial' : 'Film',
+        title,
+        releaseYear: (item.release_date || item.first_air_date || '').slice(0, 4),
+        posterUrl: item.poster_path ? `${TMDB_IMG}${item.poster_path}` : '',
+        overview: item.overview || 'Brak opisu po polsku.',
+        voteAverage: item.vote_average ? Number(item.vote_average.toFixed(1)) : 0,
+        reason: `Podobne do: ${seed.title}`
+      });
+    });
+  }
+
+  // Jeśli biblioteka jest pusta -> pobierz najpopularniejsze z tygodnia (Trending)
+  if (collectedMap.size === 0) {
+    const mediaPath = recType === 'Serial' ? 'tv' : recType === 'Film' ? 'movie' : 'all';
+    const res = await fetch(`${TMDB_BASE}/trending/${mediaPath}/week?api_key=${apiKey}&language=pl-PL`);
+    if (res.ok) {
+      const data = await res.json();
+      (data.results || [])
+        .filter((i) => i.media_type === 'movie' || i.media_type === 'tv' || mediaPath !== 'all')
+        .slice(0, 6)
+        .forEach((item) => {
+          const mType = item.media_type || mediaPath;
+          const title = item.title || item.name;
+          if (!title) return;
+          collectedMap.set(`${mType}_${item.id}`, {
+            tmdbId: item.id,
+            mediaType: mType,
+            type: mType === 'tv' ? 'Serial' : 'Film',
+            title,
+            releaseYear: (item.release_date || item.first_air_date || '').slice(0, 4),
+            posterUrl: item.poster_path ? `${TMDB_IMG}${item.poster_path}` : '',
+            overview: item.overview || 'Na czasie w tym tygodniu.',
+            voteAverage: item.vote_average ? Number(item.vote_average.toFixed(1)) : 0,
+            reason: 'Hit tygodnia w TMDB'
+          });
+        });
+    }
+  }
+
+  return Array.from(collectedMap.values())
+    .sort((a, b) => b.voteAverage - a.voteAverage)
+    .slice(0, 6);
 }
 
 // --- KOMPONENT GŁÓWNY ---
@@ -541,10 +585,9 @@ export default function App() {
   const [seasonCheckLoadingId, setSeasonCheckLoadingId] = useState(null);
   const [seasonCheckResult, setSeasonCheckResult] = useState(null);
 
-  // Wieczór: AI rekomendacje + losowanie
-  const [recMood, setRecMood] = useState('');
-  const [recPlatform, setRecPlatform] = useState('Wszystkie');
-  const [recMaxMin, setRecMaxMin] = useState('');
+  // Wieczór: Rekomendacje TMDB + losowanie
+  const [recType, setRecType] = useState('Wszystkie');
+  const [recCategory, setRecCategory] = useState('Wszystkie');
   const [recLoading, setRecLoading] = useState(false);
   const [recResults, setRecResults] = useState([]);
   const [recError, setRecError] = useState('');
@@ -780,6 +823,7 @@ export default function App() {
       const details = await getTMDBDetails(item.tmdbId, item.mediaType);
       if (details.type === 'Film') {
         await addDoc(getColRef('movies'), {
+          tmdbId: details.tmdbId,
           title: details.title,
           platform: details.platform,
           category: details.category,
@@ -795,6 +839,7 @@ export default function App() {
         showToast(`Dodano film "${details.title}" z plakatem!`);
       } else {
         await addDoc(getColRef('series'), {
+          tmdbId: details.tmdbId,
           title: details.title,
           platform: details.platform,
           category: details.category,
@@ -968,15 +1013,15 @@ export default function App() {
     showToast('Usunięto wpis z planera.');
   };
 
-  // --- AI HANDLERY ---
+  // --- TMDB: NOWY SEZON I REKOMENDACJE ---
   const handleCheckNewSeason = async (series) => {
     setSeasonCheckLoadingId(series.id);
     try {
-      const res = await checkNewSeasonWithAI(series.title);
+      const res = await checkNewSeasonWithTMDB(series);
       setSeasonCheckResult({ series, ...res });
     } catch (err) {
       console.error('Błąd sprawdzania sezonu:', err);
-      showToast('Nie udało się sprawdzić statusu nowego sezonu.', 'error');
+      showToast(err.message || 'Nie udało się sprawdzić statusu serialu w TMDB.', 'error');
     } finally {
       setSeasonCheckLoadingId(null);
     }
@@ -988,19 +1033,18 @@ export default function App() {
     setRecError('');
     setRecResults([]);
     try {
-      const favorites = [
-        ...seriesList.filter((s) => s.rating >= 8),
-        ...moviesList.filter((m) => m.rating >= 8)
-      ];
-      const recs = await getAIRecommendations({
-        favorites,
-        mood: recMood,
-        maxMinutes: recMaxMin,
-        platform: recPlatform
+      const recs = await getTMDBRecommendations({
+        seriesList,
+        moviesList,
+        recType,
+        recCategory
       });
+      if (recs.length === 0) {
+        setRecError('Nie znaleziono nowych propozycji. Zmień filtry lub dodaj więcej tytułów.');
+      }
       setRecResults(recs);
     } catch (err) {
-      setRecError(err.message || 'Nie udało się pobrać rekomendacji AI.');
+      setRecError(err.message || 'Nie udało się pobrać rekomendacji z TMDB.');
     } finally {
       setRecLoading(false);
     }
@@ -1197,7 +1241,7 @@ export default function App() {
               <Tv className="w-6 h-6 text-white" />
             </div>
             <div>
-              <h1 className="text-2xl font-bold tracking-tight">WatchTracker AI</h1>
+              <h1 className="text-2xl font-bold tracking-tight">WatchTracker</h1>
               <p className="text-xs text-slate-400">Twój inteligentny tracker filmów i seriali</p>
             </div>
           </div>
@@ -1285,7 +1329,7 @@ export default function App() {
               <Tv className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h1 className="font-bold text-base sm:text-lg leading-tight">WatchTracker AI</h1>
+              <h1 className="font-bold text-base sm:text-lg leading-tight">WatchTracker</h1>
               {roomCode ? (
                 <p className="text-[11px] text-violet-400 font-semibold">Pokój: {roomCode}</p>
               ) : (
@@ -1510,7 +1554,7 @@ export default function App() {
                       <th className="px-4 py-3 w-48">Postęp %</th>
                       <th className="px-4 py-3">Status</th>
                       <th className="px-4 py-3">Ocena</th>
-                      <th className="px-4 py-3 text-right">Akcja AI</th>
+                      <th className="px-4 py-3 text-right">Status TMDB</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800">
@@ -1736,7 +1780,7 @@ export default function App() {
                           </button>
                         )}
                         {s.trailerUrl && (
-                          <a href={s.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg transition" title="Zwiastun Play">
+                          <a href={s.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg transition" title="Zwiastun YouTube">
                             <Play className="w-4 h-4" />
                           </a>
                         )}
@@ -1895,7 +1939,7 @@ export default function App() {
                           </button>
                         )}
                         {m.trailerUrl && (
-                          <a href={m.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg">
+                          <a href={m.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg" title="Zwiastun YouTube">
                             <Play className="w-3.5 h-3.5" />
                           </a>
                         )}
@@ -1918,72 +1962,76 @@ export default function App() {
           </div>
         )}
 
-        {/* --- ZAKŁADKA: WIECZÓR (AI REKOMENDACJE + LOSOWANIE) --- */}
+        {/* --- ZAKŁADKA: WIECZÓR (REKOMENDACJE TMDB + LOSOWANIE) --- */}
         {activeTab === 'tonight' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-emerald-400" />
-                <h2 className="text-lg font-bold">Co dziś obejrzeć? (AI)</h2>
+                <h2 className="text-lg font-bold">Co dziś obejrzeć? (TMDB)</h2>
               </div>
               <p className="text-xs text-slate-400">
-                Gemini przeanalizuje Twoje najwyżej ocenione tytuły (8–10/10) i dobierze 3 propozycje na dzisiejszy wieczór.
+                Pobiera polecane tytuły bezpośrednio z bazy TMDB na podstawie Twoich najwyżej ocenionych filmów i seriali — bez limitów AI.
               </p>
 
               <form onSubmit={handleGetRecommendations} className="space-y-3">
-                <input
-                  type="text"
-                  placeholder="Na co masz ochotę? (np. mroczny kryminał, lekka komedia)"
-                  value={recMood}
-                  onChange={(e) => setRecMood(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-500"
-                />
                 <div className="grid grid-cols-2 gap-3">
-                  <select value={recPlatform} onChange={(e) => setRecPlatform(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
-                    <option value="Wszystkie">Dowolna platforma</option>
-                    {PLATFORMS.map((p) => <option key={p}>{p}</option>)}
-                  </select>
-                  <input
-                    type="number"
-                    placeholder="Max czas (min)"
-                    value={recMaxMin}
-                    onChange={(e) => setRecMaxMin(e.target.value)}
-                    className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-                  />
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">Typ</label>
+                    <select value={recType} onChange={(e) => setRecType(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                      <option value="Wszystkie">Filmy i seriale</option>
+                      <option value="Film">Tylko filmy</option>
+                      <option value="Serial">Tylko seriale</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">Gatunek</label>
+                    <select value={recCategory} onChange={(e) => setRecCategory(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                      <option value="Wszystkie">Na podstawie moich ocen</option>
+                      {Object.keys(CATEGORY_TO_TMDB_GENRE).map((c) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  </div>
                 </div>
                 <button
                   type="submit"
                   disabled={recLoading}
-                  className="w-full bg-gradient-to-r from-emerald-500 to-blue-600 text-white font-semibold py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+                  className="w-full bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white font-semibold py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50 transition"
                 >
                   {recLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                  Zaproponuj 3 tytuły
+                  Pokaż polecane tytuły
                 </button>
               </form>
 
               {recError && <p className="text-xs text-rose-400">{recError}</p>}
 
-              <div className="space-y-3">
-                {recResults.map((rec, idx) => (
-                  <div key={idx} className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="text-[11px] font-bold uppercase text-emerald-400">{rec.type} • {rec.platform}</span>
-                        <h3 className="font-bold text-sm">{rec.title}</h3>
-                        <p className="text-[11px] text-slate-400">{rec.duration}</p>
+              <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
+                {recResults.map((rec) => (
+                  <div key={`${rec.mediaType}_${rec.tmdbId}`} className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex gap-3 items-center">
+                    {rec.posterUrl ? (
+                      <img src={rec.posterUrl} alt={rec.title} className="w-14 h-20 object-cover rounded-lg shrink-0" />
+                    ) : (
+                      <div className="w-14 h-20 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
+                        <Film className="w-5 h-5 text-slate-500" />
                       </div>
-                      <button
-                        onClick={() => {
-                          setTmdbQuery(rec.title);
-                          setShowTMDBModal(true);
-                          handleTMDBSearch(null, rec.title);
-                        }}
-                        className="text-xs bg-slate-800 hover:bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg transition shrink-0"
-                      >
-                        Znajdź w TMDB
-                      </button>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-800 text-emerald-400">{rec.type}</span>
+                        <span className="text-xs text-slate-400">{rec.releaseYear}</span>
+                        {rec.voteAverage > 0 && <span className="text-xs text-amber-400">★ {rec.voteAverage}</span>}
+                      </div>
+                      <h3 className="font-bold text-sm truncate mt-0.5">{rec.title}</h3>
+                      <p className="text-[11px] text-blue-300 truncate">{rec.reason}</p>
+                      <p className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">{rec.overview}</p>
                     </div>
-                    <p className="text-xs text-slate-300">{rec.reason}</p>
+                    <button
+                      onClick={() => handleAddFromTMDB(rec)}
+                      disabled={tmdbAddingId === rec.tmdbId}
+                      className="shrink-0 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-3 py-2 rounded-lg flex items-center gap-1 transition"
+                    >
+                      {tmdbAddingId === rec.tmdbId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                      Dodaj
+                    </button>
                   </div>
                 ))}
               </div>
@@ -2240,7 +2288,7 @@ export default function App() {
               <p className="font-bold text-emerald-400 text-sm">{seasonCheckResult.headline}</p>
               <p className="text-xs text-slate-300">{seasonCheckResult.details}</p>
               {seasonCheckResult.releaseDate && (
-                <p className="text-xs text-amber-400 font-medium">Przewidywana data: {seasonCheckResult.releaseDate}</p>
+                <p className="text-xs text-amber-400 font-medium">Data w TMDB: {seasonCheckResult.releaseDate}</p>
               )}
             </div>
             <div className="flex gap-2">
@@ -2253,7 +2301,7 @@ export default function App() {
                       platform: seasonCheckResult.series.platform,
                       releaseDate: seasonCheckResult.releaseDate || TODAY_ISO,
                       note: seasonCheckResult.headline,
-                      source: 'Gemini AI'
+                      source: 'TMDB'
                     });
                     setSeasonCheckResult(null);
                   }}
