@@ -44,7 +44,12 @@ import {
   Award,
   Filter,
   Loader2,
-  CalendarPlus
+  CalendarPlus,
+  Dices,
+  Users,
+  ThumbsUp,
+  Youtube,
+  Clapperboard
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -113,6 +118,28 @@ const PIE_COLORS = [
 
 const TODAY_ISO = new Date().toISOString().split('T')[0];
 
+const TMDB_BASE = 'https://api.themoviedb.org/3';
+const TMDB_IMG = 'https://image.tmdb.org/t/p/w500';
+const GENRE_MAP = {
+  80: 'Kryminał',
+  18: 'Dramat',
+  35: 'Komedia',
+  99: 'Dokument',
+  53: 'Thriller',
+  878: 'Sci-Fi',
+  10765: 'Sci-Fi',
+  28: 'Akcja',
+  10759: 'Akcja'
+};
+
+function mapGenre(genres = []) {
+  for (const g of genres) {
+    const id = typeof g === 'object' ? g.id : g;
+    if (GENRE_MAP[id]) return GENRE_MAP[id];
+  }
+  return 'Inna';
+}
+
 // --- PRZYKŁADOWE DANE Z EXCELA ---
 const SAMPLE_SERIES = [
   {
@@ -122,6 +149,7 @@ const SAMPLE_SERIES = [
     rating: 9,
     episodeDuration: 52,
     notes: 'Kontynuacja hitowej serii o Dexterze.',
+    votes: [],
     episodes: [
       { id: 'ep1', season: 2, number: 1, title: 'Odcinek 1', releaseDate: '2026-11-10', watched: true },
       { id: 'ep2', season: 2, number: 2, title: 'Odcinek 2', releaseDate: '2026-11-17', watched: true },
@@ -136,6 +164,7 @@ const SAMPLE_SERIES = [
     rating: 8,
     episodeDuration: 45,
     notes: 'Miniserial dokumentalny.',
+    votes: [],
     episodes: [
       { id: 'ep1', season: 1, number: 1, title: 'Odcinek 1', releaseDate: '2025-12-01', watched: true },
       { id: 'ep2', season: 1, number: 2, title: 'Odcinek 2', releaseDate: '2025-12-01', watched: true },
@@ -149,6 +178,7 @@ const SAMPLE_SERIES = [
     rating: 8,
     episodeDuration: 28,
     notes: 'Szósty sezon polskiej wersji biura.',
+    votes: [],
     episodes: [
       { id: 'ep1', season: 6, number: 1, title: 'Powrót do biura', releaseDate: '2026-10-15', watched: true },
       { id: 'ep2', season: 6, number: 2, title: 'Audyt', releaseDate: '2026-10-22', watched: false },
@@ -163,6 +193,7 @@ const SAMPLE_SERIES = [
     rating: 7,
     episodeDuration: 44,
     notes: 'Do obejrzenia w wolny weekend.',
+    votes: [],
     episodes: [
       { id: 'ep1', season: 1, number: 1, title: 'Odcinek 1', releaseDate: '2024-05-01', watched: false },
       { id: 'ep2', season: 1, number: 2, title: 'Odcinek 2', releaseDate: '2024-05-08', watched: false },
@@ -180,6 +211,7 @@ const SAMPLE_MOVIES = [
     duration: 149,
     rating: 9,
     watched: true,
+    votes: [],
     notes: 'Świetny zwrot akcji.'
   }
 ];
@@ -216,6 +248,115 @@ function getSeriesStats(series) {
 function formatHours(minutes) {
   const hrs = minutes / 60;
   return hrs < 10 ? hrs.toFixed(1) : Math.round(hrs).toString();
+}
+
+// --- TMDB API (PLAKATY, ZWIASTUNY, ODCINKI) ---
+async function searchTMDB(query) {
+  const apiKey = import.meta.env.VITE_TMDB_API_KEY;
+  if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY w ustawieniach Vercel.');
+
+  const url = `${TMDB_BASE}/search/multi?api_key=${apiKey}&language=pl-PL&query=${encodeURIComponent(query)}&include_adult=false`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Błąd TMDB (${res.status})`);
+  const data = await res.json();
+
+  return (data.results || [])
+    .filter((item) => item.media_type === 'movie' || item.media_type === 'tv')
+    .slice(0, 8)
+    .map((item) => ({
+      tmdbId: item.id,
+      mediaType: item.media_type,
+      title: item.title || item.name,
+      releaseYear: (item.release_date || item.first_air_date || '').slice(0, 4),
+      posterUrl: item.poster_path ? `${TMDB_IMG}${item.poster_path}` : '',
+      overview: item.overview || '',
+      category: mapGenre(item.genre_ids),
+      voteAverage: item.vote_average ? Number(item.vote_average.toFixed(1)) : 0
+    }));
+}
+
+async function getTMDBDetails(tmdbId, mediaType) {
+  const apiKey = import.meta.env.VITE_TMDB_API_KEY;
+  if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY.');
+
+  const res = await fetch(
+    `${TMDB_BASE}/${mediaType}/${tmdbId}?api_key=${apiKey}&language=pl-PL&append_to_response=videos,watch/providers`
+  );
+  if (!res.ok) throw new Error(`Błąd szczegółów TMDB (${res.status})`);
+  const d = await res.json();
+
+  let videos = d.videos?.results || [];
+  if (videos.length === 0) {
+    const vidRes = await fetch(`${TMDB_BASE}/${mediaType}/${tmdbId}/videos?api_key=${apiKey}&language=en-US`);
+    if (vidRes.ok) {
+      const vidData = await vidRes.json();
+      videos = vidData.results || [];
+    }
+  }
+  const trailer =
+    videos.find((v) => v.site === 'YouTube' && v.type === 'Trailer') ||
+    videos.find((v) => v.site === 'YouTube');
+  const trailerUrl = trailer ? `https://www.youtube.com/watch?v=${trailer.key}` : '';
+
+  const plProviders = d['watch/providers']?.results?.PL?.flatrate || [];
+  const providerNames = plProviders.map((p) => p.provider_name.toLowerCase());
+  let platform = 'Inna';
+  if (providerNames.some((n) => n.includes('netflix'))) platform = 'Netflix';
+  else if (providerNames.some((n) => n.includes('max') || n.includes('hbo'))) platform = 'HBO Max';
+  else if (providerNames.some((n) => n.includes('canal'))) platform = 'CANAL+';
+  else if (providerNames.some((n) => n.includes('amazon') || n.includes('prime'))) platform = 'Prime Video';
+  else if (providerNames.some((n) => n.includes('disney'))) platform = 'Disney+';
+  else if (providerNames.some((n) => n.includes('apple'))) platform = 'Apple TV+';
+
+  const base = {
+    tmdbId: d.id,
+    title: d.title || d.name,
+    platform,
+    category: mapGenre(d.genres),
+    posterUrl: d.poster_path ? `${TMDB_IMG}${d.poster_path}` : '',
+    trailerUrl,
+    notes: d.overview || '',
+    releaseYear: (d.release_date || d.first_air_date || '').slice(0, 4)
+  };
+
+  if (mediaType === 'movie') {
+    return { ...base, type: 'Film', duration: d.runtime || 120 };
+  }
+
+  const validSeasons = (d.seasons || []).filter((s) => s.season_number > 0).slice(0, 10);
+  const episodes = [];
+  for (const season of validSeasons) {
+    try {
+      const sRes = await fetch(
+        `${TMDB_BASE}/tv/${tmdbId}/season/${season.season_number}?api_key=${apiKey}&language=pl-PL`
+      );
+      if (!sRes.ok) continue;
+      const sData = await sRes.json();
+      (sData.episodes || []).forEach((ep) => {
+        episodes.push({
+          id: `tmdb_${tmdbId}_s${ep.season_number}e${ep.episode_number}`,
+          season: ep.season_number,
+          number: ep.episode_number,
+          title: ep.name || `Odcinek ${ep.episode_number}`,
+          overview: ep.overview || '',
+          releaseDate: ep.air_date || '',
+          watched: false
+        });
+      });
+    } catch (e) {
+      console.warn(`Pominięto sezon ${season.season_number}`, e);
+    }
+  }
+
+  return {
+    ...base,
+    type: 'Serial',
+    episodeDuration: d.episode_run_time?.[0] || 45,
+    episodes:
+      episodes.length > 0
+        ? episodes
+        : [{ id: `ep_${Date.now()}`, season: 1, number: 1, title: 'Odcinek 1', releaseDate: TODAY_ISO, watched: false }]
+  };
 }
 
 // --- GEMINI API: AUTO-DISCOVERY + SMART FALLBACK ---
@@ -257,27 +398,23 @@ async function getAvailableGeminiModels(apiKey) {
 
     if (valid.length > 0) {
       cachedGeminiModels = valid;
-      console.log('Wykryte modele Gemini dla Twojego klucza:', cachedGeminiModels);
       return cachedGeminiModels;
     }
   } catch (err) {
-    console.warn('Nie udało się pobrać listy modeli, używam listy zapasowej:', err);
+    console.warn('Fallback listy modeli Gemini:', err);
   }
 
-  return ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-pro'];
+  return ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
 }
 
 async function callGeminiSmart(userPrompt, systemInstructionText) {
   const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('Brak klucza VITE_GEMINI_API_KEY w ustawieniach Vercel.');
-  }
+  if (!apiKey) throw new Error('Brak klucza VITE_GEMINI_API_KEY w ustawieniach Vercel.');
 
   const models = await getAvailableGeminiModels(apiKey);
 
   for (const model of models) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-
     const payloads = [
       {
         contents: [{ parts: [{ text: userPrompt }] }],
@@ -296,16 +433,8 @@ async function callGeminiSmart(userPrompt, systemInstructionText) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
         });
-
-        if (res.status === 404 || res.status === 429) {
-          console.warn(`Model ${model} zwrócił ${res.status}, próbuję kolejny...`);
-          break;
-        }
-
-        if (!res.ok) {
-          console.warn(`Model ${model} zwrócił ${res.status}, próbuję tryb bez narzędzi...`);
-          continue;
-        }
+        if (res.status === 404 || res.status === 429) break;
+        if (!res.ok) continue;
 
         const data = await res.json();
         const text =
@@ -313,11 +442,7 @@ async function callGeminiSmart(userPrompt, systemInstructionText) {
             ?.map((p) => p.text || '')
             .join('')
             .trim() || '';
-
-        if (text) {
-          console.log(`Sukces! Odpowiedź z modelu: ${model}`);
-          return text;
-        }
+        if (text) return text;
       } catch (err) {
         console.warn(`Błąd sieci dla modelu ${model}:`, err);
       }
@@ -325,33 +450,6 @@ async function callGeminiSmart(userPrompt, systemInstructionText) {
   }
 
   throw new Error('Żaden z dostępnych modeli Gemini nie odpowiedział poprawnie.');
-}
-
-async function fetchMediaInfoWithAI(query) {
-  const systemInstruction = `Jesteś ekspertem filmowo-serialowym. Wyszukaj dokładne informacje o podanym tytule (serialu lub filmie) i zwróć WYŁĄCZNIE poprawny obiekt JSON bez żadnego dodatkowego tekstu, markdown ani backticks.
-Format JSON:
-{
-  "title": "Oficjalny polski lub oryginalny tytuł",
-  "type": "Serial" lub "Film",
-  "platform": "Netflix" | "HBO Max" | "CANAL+" | "Prime Video" | "Disney+" | "Apple TV+" | "Vider" | "Inna",
-  "category": "Kryminał" | "Dramat" | "Komedia" | "Dokument" | "Thriller" | "Sci-Fi" | "Akcja" | "Inna",
-  "seasons": liczba (dla filmu 1),
-  "episodes": liczba (dla filmu 1),
-  "duration": liczba minut (średni czas odcinka lub filmu),
-  "releaseYear": "YYYY",
-  "description": "Krótki opis 1-2 zdania po polsku",
-  "seasonStatus": "Informacja czy jest nowy sezon lub kiedy planowana jest premiera po polsku",
-  "upcomingDate": "YYYY-MM-DD jeśli znana przyszła premiera, w przeciwnym razie pusty string"
-}`;
-
-  const rawText = await callGeminiSmart(
-    `Znajdź informacje o tytule: "${query}". Dzisiejsza data to ${TODAY_ISO}.`,
-    systemInstruction
-  );
-
-  const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) throw new Error('Nie udało się odczytać danych JSON z odpowiedzi AI.');
-  return JSON.parse(jsonMatch[0]);
 }
 
 async function checkNewSeasonWithAI(title) {
@@ -368,9 +466,36 @@ async function checkNewSeasonWithAI(title) {
     `Sprawdź czy serial "${title}" ma nowy sezon albo kiedy będzie jego premiera.`,
     systemInstruction
   );
-
   const jsonMatch = rawText.match(/\{[\s\S]*\}/);
   if (!jsonMatch) throw new Error('Nie udało się odczytać odpowiedzi AI.');
+  return JSON.parse(jsonMatch[0]);
+}
+
+async function getAIRecommendations({ favorites, mood, maxMinutes, platform }) {
+  const favText =
+    favorites.length > 0
+      ? favorites.map((f) => `${f.title} (${f.rating}/10, ${f.category})`).join(', ')
+      : 'brak ocenionych';
+
+  const systemInstruction = `Jesteś doradcą filmowo-serialowym. Zaproponuj dokładnie 3 trafione tytuły (filmy lub seriale) dopasowane do gustu użytkownika i preferencji na dzisiejszy wieczór. Zwróć WYŁĄCZNIE poprawną tablicę JSON (bez markdown):
+[
+  {
+    "title": "Tytuł",
+    "type": "Serial" lub "Film",
+    "platform": "Platforma (np. Netflix, HBO Max, CANAL+, Prime Video, Disney+, Apple TV+)",
+    "duration": "np. 45 min/odc. lub 115 min",
+    "reason": "1-2 zdania dlaczego to idealny wybór na dziś po polsku"
+  }
+]`;
+
+  const prompt = `Ulubione tytuły użytkownika: ${favText}.
+Preferencja / nastrój na dziś: "${mood || 'coś wciągającego'}".
+Preferowana platforma: ${platform === 'Wszystkie' ? 'dowolna popularna w Polsce' : platform}.
+Dostępny czas: ${maxMinutes ? `maksymalnie około ${maxMinutes} minut` : 'dowolny'}.`;
+
+  const rawText = await callGeminiSmart(prompt, systemInstruction);
+  const jsonMatch = rawText.match(/\[[\s\S]*\]/);
+  if (!jsonMatch) throw new Error('Nie udało się odczytać rekomendacji AI.');
   return JSON.parse(jsonMatch[0]);
 }
 
@@ -383,6 +508,11 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
 
+  // Wspólny pokój (tryb dla dwóch osób)
+  const [roomCode, setRoomCode] = useState(() => localStorage.getItem('wt_room_code') || '');
+  const [showRoomModal, setShowRoomModal] = useState(false);
+  const [roomInput, setRoomInput] = useState('');
+
   const [activeTab, setActiveTab] = useState('dashboard');
   const [seriesList, setSeriesList] = useState([]);
   const [moviesList, setMoviesList] = useState([]);
@@ -393,25 +523,34 @@ export default function App() {
   const [platformFilter, setPlatformFilter] = useState('Wszystkie');
   const [statusFilter, setStatusFilter] = useState('Wszystkie');
   const [searchQuery, setSearchQuery] = useState('');
-
-  // Rozwinięte seriale
   const [expandedSeriesId, setExpandedSeriesId] = useState(null);
 
   // Modale i powiadomienia
-  const [showAIModal, setShowAIModal] = useState(false);
+  const [showTMDBModal, setShowTMDBModal] = useState(false);
   const [showManualSeriesModal, setShowManualSeriesModal] = useState(false);
   const [showManualMovieModal, setShowManualMovieModal] = useState(false);
   const [toast, setToast] = useState(null);
 
-  // AI stany
-  const [aiQuery, setAiQuery] = useState('');
-  const [aiLoading, setAiLoading] = useState(false);
-  const [aiResult, setAiResult] = useState(null);
-  const [aiError, setAiError] = useState('');
+  // TMDB stany
+  const [tmdbQuery, setTmdbQuery] = useState('');
+  const [tmdbResults, setTmdbResults] = useState([]);
+  const [tmdbLoading, setTmdbLoading] = useState(false);
+  const [tmdbAddingId, setTmdbAddingId] = useState(null);
+  const [tmdbError, setTmdbError] = useState('');
 
   // Sprawdzanie nowego sezonu
   const [seasonCheckLoadingId, setSeasonCheckLoadingId] = useState(null);
   const [seasonCheckResult, setSeasonCheckResult] = useState(null);
+
+  // Wieczór: AI rekomendacje + losowanie
+  const [recMood, setRecMood] = useState('');
+  const [recPlatform, setRecPlatform] = useState('Wszystkie');
+  const [recMaxMin, setRecMaxMin] = useState('');
+  const [recLoading, setRecLoading] = useState(false);
+  const [recResults, setRecResults] = useState([]);
+  const [recError, setRecError] = useState('');
+  const [randomPlatform, setRandomPlatform] = useState('Wszystkie');
+  const [randomPick, setRandomPick] = useState(null);
 
   // Formularz ręczny serialu
   const [newSeries, setNewSeries] = useState({
@@ -452,6 +591,27 @@ export default function App() {
     setTimeout(() => setToast(null), 3500);
   }, []);
 
+  // Ścieżka w Firestore (prywatna lub wspólny pokój)
+  const getColRef = useCallback(
+    (colName) => {
+      if (roomCode) {
+        return collection(db, 'artifacts', appId, 'rooms', roomCode.toUpperCase(), colName);
+      }
+      return collection(db, 'artifacts', appId, 'users', user.uid, colName);
+    },
+    [user, roomCode]
+  );
+
+  const getDocRef = useCallback(
+    (colName, id) => {
+      if (roomCode) {
+        return doc(db, 'artifacts', appId, 'rooms', roomCode.toUpperCase(), colName, id);
+      }
+      return doc(db, 'artifacts', appId, 'users', user.uid, colName, id);
+    },
+    [user, roomCode]
+  );
+
   // --- FIREBASE AUTH INIT ---
   useEffect(() => {
     const initAuth = async () => {
@@ -483,15 +643,10 @@ export default function App() {
     }
 
     setDataLoading(true);
-    const seriesRef = collection(db, 'artifacts', appId, 'users', user.uid, 'series');
-    const moviesRef = collection(db, 'artifacts', appId, 'users', user.uid, 'movies');
-    const plannerRef = collection(db, 'artifacts', appId, 'users', user.uid, 'planner');
-
     const unsubSeries = onSnapshot(
-      seriesRef,
+      getColRef('series'),
       (snap) => {
-        const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        setSeriesList(items);
+        setSeriesList(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
         setDataLoading(false);
       },
       (err) => {
@@ -501,18 +656,14 @@ export default function App() {
     );
 
     const unsubMovies = onSnapshot(
-      moviesRef,
-      (snap) => {
-        setMoviesList(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-      },
+      getColRef('movies'),
+      (snap) => setMoviesList(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
       (err) => console.error(err)
     );
 
     const unsubPlanner = onSnapshot(
-      plannerRef,
-      (snap) => {
-        setPlannerList(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-      },
+      getColRef('planner'),
+      (snap) => setPlannerList(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
       (err) => console.error(err)
     );
 
@@ -521,15 +672,14 @@ export default function App() {
       unsubMovies();
       unsubPlanner();
     };
-  }, [user]);
+  }, [user, roomCode, getColRef]);
 
   // --- HANDLERY LOGOWANIA ---
   const handleGoogleLogin = async () => {
     setAuthError('');
     try {
-      const provider = new GoogleAuthProvider();
-      await signInWithPopup(auth, provider);
-    } catch (err) {
+      await signInWithPopup(auth, new GoogleAuthProvider());
+    } catch {
       setAuthError('Logowanie Google nie powiodło się. Możesz użyć emaila lub trybu gościa.');
     }
   };
@@ -543,7 +693,7 @@ export default function App() {
       } else {
         await createUserWithEmailAndPassword(auth, email, password);
       }
-    } catch (err) {
+    } catch {
       setAuthError(
         authMode === 'login'
           ? 'Nieprawidłowy email lub hasło.'
@@ -556,7 +706,7 @@ export default function App() {
     setAuthError('');
     try {
       await signInAnonymously(auth);
-    } catch (err) {
+    } catch {
       setAuthError('Nie udało się uruchomić sesji gościa.');
     }
   };
@@ -565,22 +715,105 @@ export default function App() {
     await signOut(auth);
   };
 
+  // --- WSPÓLNY POKÓJ ---
+  const joinRoom = (e) => {
+    e.preventDefault();
+    const cleaned = roomInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (!cleaned) return;
+    setRoomCode(cleaned);
+    localStorage.setItem('wt_room_code', cleaned);
+    setShowRoomModal(false);
+    setRoomInput('');
+    showToast(`Połączono ze wspólnym pokojem: ${cleaned}`);
+  };
+
+  const leaveRoom = () => {
+    setRoomCode('');
+    localStorage.removeItem('wt_room_code');
+    setShowRoomModal(false);
+    showToast('Wrócono do Twojej prywatnej biblioteki.');
+  };
+
+  const toggleVote = async (colName, item) => {
+    if (!user) return;
+    const votes = Array.isArray(item.votes) ? item.votes : [];
+    const hasVoted = votes.includes(user.uid);
+    const updated = hasVoted ? votes.filter((v) => v !== user.uid) : [...votes, user.uid];
+    await updateDoc(getDocRef(colName, item.id), { votes: updated });
+  };
+
   // --- ŁADOWANIE PRZYKŁADOWYCH DANYCH ---
   const loadSampleData = async () => {
     if (!user) return;
     try {
-      for (const s of SAMPLE_SERIES) {
-        await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'series'), s);
-      }
-      for (const m of SAMPLE_MOVIES) {
-        await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'movies'), m);
-      }
-      for (const p of SAMPLE_PLANNER) {
-        await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'planner'), p);
-      }
+      for (const s of SAMPLE_SERIES) await addDoc(getColRef('series'), s);
+      for (const m of SAMPLE_MOVIES) await addDoc(getColRef('movies'), m);
+      for (const p of SAMPLE_PLANNER) await addDoc(getColRef('planner'), p);
       showToast('Przykładowa lista została załadowana!');
-    } catch (err) {
+    } catch {
       showToast('Błąd podczas ładowania danych.', 'error');
+    }
+  };
+
+  // --- TMDB WYSZUKIWANIE I DODAWANIE ---
+  const handleTMDBSearch = async (e, customQuery) => {
+    if (e) e.preventDefault();
+    const q = (customQuery ?? tmdbQuery).trim();
+    if (!q) return;
+    setTmdbLoading(true);
+    setTmdbError('');
+    setTmdbResults([]);
+    try {
+      const results = await searchTMDB(q);
+      if (results.length === 0) setTmdbError('Nic nie znaleziono w TMDB. Spróbuj wpisać oryginalny tytuł.');
+      setTmdbResults(results);
+    } catch (err) {
+      setTmdbError(err.message || 'Błąd połączenia z TMDB.');
+    } finally {
+      setTmdbLoading(false);
+    }
+  };
+
+  const handleAddFromTMDB = async (item) => {
+    if (!user) return;
+    setTmdbAddingId(item.tmdbId);
+    try {
+      const details = await getTMDBDetails(item.tmdbId, item.mediaType);
+      if (details.type === 'Film') {
+        await addDoc(getColRef('movies'), {
+          title: details.title,
+          platform: details.platform,
+          category: details.category,
+          releaseYear: details.releaseYear,
+          duration: details.duration,
+          posterUrl: details.posterUrl,
+          trailerUrl: details.trailerUrl,
+          rating: 0,
+          watched: false,
+          votes: [],
+          notes: details.notes
+        });
+        showToast(`Dodano film "${details.title}" z plakatem!`);
+      } else {
+        await addDoc(getColRef('series'), {
+          title: details.title,
+          platform: details.platform,
+          category: details.category,
+          episodeDuration: details.episodeDuration,
+          posterUrl: details.posterUrl,
+          trailerUrl: details.trailerUrl,
+          rating: 0,
+          votes: [],
+          notes: details.notes,
+          episodes: details.episodes
+        });
+        showToast(`Dodano serial "${details.title}" (${details.episodes.length} odc.)!`);
+      }
+      setShowTMDBModal(false);
+    } catch {
+      showToast('Nie udało się pobrać szczegółów z TMDB.', 'error');
+    } finally {
+      setTmdbAddingId(null);
     }
   };
 
@@ -598,13 +831,14 @@ export default function App() {
       watched: false
     }));
 
-    await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'series'), {
+    await addDoc(getColRef('series'), {
       title: newSeries.title.trim(),
       platform: newSeries.platform,
       category: newSeries.category,
       episodeDuration: Number(newSeries.episodeDuration) || 45,
       rating: Number(newSeries.rating) || 0,
       notes: newSeries.notes,
+      votes: [],
       episodes
     });
 
@@ -628,16 +862,14 @@ export default function App() {
     const updatedEpisodes = series.episodes.map((ep) =>
       ep.id === episodeId ? { ...ep, watched: !ep.watched } : ep
     );
-    await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'series', series.id), {
-      episodes: updatedEpisodes
-    });
+    await updateDoc(getDocRef('series', series.id), { episodes: updatedEpisodes });
   };
 
   const markNextEpisodeWatched = async (series) => {
     const stats = getSeriesStats(series);
     if (!stats.nextEpisode) return;
     await toggleEpisodeWatched(series, stats.nextEpisode.id);
-    showToast(`Oznaczono jako obejrzany: ${series.title} — odc. ${stats.nextEpisode.number}`);
+    showToast(`Oznaczono jako obejrzany: ${series.title} — S${stats.nextEpisode.season}E${stats.nextEpisode.number}`);
   };
 
   const markSeasonWatched = async (series, seasonNum, watchedVal) => {
@@ -645,9 +877,7 @@ export default function App() {
     const updatedEpisodes = series.episodes.map((ep) =>
       ep.season === seasonNum ? { ...ep, watched: watchedVal } : ep
     );
-    await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'series', series.id), {
-      episodes: updatedEpisodes
-    });
+    await updateDoc(getDocRef('series', series.id), { episodes: updatedEpisodes });
     showToast(`Zaktualizowano sezon ${seasonNum} (${series.title})`);
   };
 
@@ -668,22 +898,18 @@ export default function App() {
         watched: false
       }
     ];
-    await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'series', series.id), {
-      episodes: updated
-    });
+    await updateDoc(getDocRef('series', series.id), { episodes: updated });
     showToast(`Dodano odcinek ${nextNum} do ${series.title}`);
   };
 
   const updateSeriesField = async (seriesId, field, value) => {
     if (!user) return;
-    await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'series', seriesId), {
-      [field]: value
-    });
+    await updateDoc(getDocRef('series', seriesId), { [field]: value });
   };
 
   const deleteSeries = async (seriesId) => {
     if (!user) return;
-    await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'series', seriesId));
+    await deleteDoc(getDocRef('series', seriesId));
     showToast('Usunięto serial.');
   };
 
@@ -691,11 +917,12 @@ export default function App() {
   const addManualMovie = async (e) => {
     e.preventDefault();
     if (!user || !newMovie.title.trim()) return;
-    await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'movies'), {
+    await addDoc(getColRef('movies'), {
       ...newMovie,
       title: newMovie.title.trim(),
       duration: Number(newMovie.duration) || 120,
-      rating: Number(newMovie.rating) || 0
+      rating: Number(newMovie.rating) || 0,
+      votes: []
     });
     setShowManualMovieModal(false);
     setNewMovie({
@@ -713,21 +940,19 @@ export default function App() {
 
   const updateMovieField = async (movieId, field, value) => {
     if (!user) return;
-    await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'movies', movieId), {
-      [field]: value
-    });
+    await updateDoc(getDocRef('movies', movieId), { [field]: value });
   };
 
   const deleteMovie = async (movieId) => {
     if (!user) return;
-    await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'movies', movieId));
+    await deleteDoc(getDocRef('movies', movieId));
     showToast('Usunięto film.');
   };
 
   // --- OPERACJE NA PLANERZE ---
   const addPlannerItem = async (item) => {
     if (!user) return;
-    await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'planner'), {
+    await addDoc(getColRef('planner'), {
       title: item.title,
       type: item.type || 'Serial',
       platform: item.platform || 'Inna',
@@ -740,75 +965,11 @@ export default function App() {
 
   const deletePlannerItem = async (id) => {
     if (!user) return;
-    await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'planner', id));
+    await deleteDoc(getDocRef('planner', id));
     showToast('Usunięto wpis z planera.');
   };
 
   // --- AI HANDLERY ---
-  const handleAISearch = async (e) => {
-    e.preventDefault();
-    if (!aiQuery.trim()) return;
-    setAiLoading(true);
-    setAiError('');
-    setAiResult(null);
-    try {
-      const data = await fetchMediaInfoWithAI(aiQuery.trim());
-      setAiResult(data);
-    } catch (err) {
-      console.error('Błąd Gemini AI:', err);
-      setAiError(err.message || 'Nie udało się pobrać danych z Gemini AI. Spróbuj ponownie.');
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
-  const handleSaveAIResult = async () => {
-    if (!user || !aiResult) return;
-    if (aiResult.type === 'Film') {
-      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'movies'), {
-        title: aiResult.title,
-        platform: PLATFORMS.includes(aiResult.platform) ? aiResult.platform : 'Inna',
-        category: CATEGORIES.includes(aiResult.category) ? aiResult.category : 'Inna',
-        releaseYear: aiResult.releaseYear || '',
-        duration: Number(aiResult.duration) || 120,
-        rating: 0,
-        watched: false,
-        notes: aiResult.description || ''
-      });
-      showToast(`Dodano film "${aiResult.title}" z AI!`);
-    } else {
-      const epCount = Math.min(50, Math.max(1, Number(aiResult.episodes) || 8));
-      const seasonsCount = Math.max(1, Number(aiResult.seasons) || 1);
-      const epsPerSeason = Math.max(1, Math.ceil(epCount / seasonsCount));
-      const episodes = Array.from({ length: epCount }, (_, i) => {
-        const seasonNum = Math.min(seasonsCount, Math.floor(i / epsPerSeason) + 1);
-        const epNum = (i % epsPerSeason) + 1;
-        return {
-          id: `ep_${Date.now()}_${i + 1}`,
-          season: seasonNum,
-          number: epNum,
-          title: `Odcinek ${epNum}`,
-          releaseDate: aiResult.upcomingDate || TODAY_ISO,
-          watched: false
-        };
-      });
-
-      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'series'), {
-        title: aiResult.title,
-        platform: PLATFORMS.includes(aiResult.platform) ? aiResult.platform : 'Inna',
-        category: CATEGORIES.includes(aiResult.category) ? aiResult.category : 'Inna',
-        episodeDuration: Number(aiResult.duration) || 45,
-        rating: 0,
-        notes: `${aiResult.description || ''} ${aiResult.seasonStatus ? `| ${aiResult.seasonStatus}` : ''}`.trim(),
-        episodes
-      });
-      showToast(`Dodano serial "${aiResult.title}" (${epCount} odc.) z AI!`);
-    }
-    setShowAIModal(false);
-    setAiResult(null);
-    setAiQuery('');
-  };
-
   const handleCheckNewSeason = async (series) => {
     setSeasonCheckLoadingId(series.id);
     try {
@@ -820,6 +981,49 @@ export default function App() {
     } finally {
       setSeasonCheckLoadingId(null);
     }
+  };
+
+  const handleGetRecommendations = async (e) => {
+    e.preventDefault();
+    setRecLoading(true);
+    setRecError('');
+    setRecResults([]);
+    try {
+      const favorites = [
+        ...seriesList.filter((s) => s.rating >= 8),
+        ...moviesList.filter((m) => m.rating >= 8)
+      ];
+      const recs = await getAIRecommendations({
+        favorites,
+        mood: recMood,
+        maxMinutes: recMaxMin,
+        platform: recPlatform
+      });
+      setRecResults(recs);
+    } catch (err) {
+      setRecError(err.message || 'Nie udało się pobrać rekomendacji AI.');
+    } finally {
+      setRecLoading(false);
+    }
+  };
+
+  const handleRandomPick = () => {
+    const candidates = [
+      ...seriesList
+        .filter((s) => getSeriesStats(s).status !== 'Ukończony')
+        .filter((s) => randomPlatform === 'Wszystkie' || s.platform === randomPlatform)
+        .map((s) => ({ ...s, mediaLabel: 'Serial', info: `${s.episodeDuration || 45} min/odc.` })),
+      ...moviesList
+        .filter((m) => !m.watched)
+        .filter((m) => randomPlatform === 'Wszystkie' || m.platform === randomPlatform)
+        .map((m) => ({ ...m, mediaLabel: 'Film', info: `${m.duration || 120} min` }))
+    ];
+    if (candidates.length === 0) {
+      showToast('Brak nieobejrzanych tytułów dla wybranej platformy!', 'error');
+      setRandomPick(null);
+      return;
+    }
+    setRandomPick(candidates[Math.floor(Math.random() * candidates.length)]);
   };
 
   // --- STATYSTYKI I DANE DO WYKRESÓW ---
@@ -966,9 +1170,10 @@ export default function App() {
       (a.releaseDate || '').localeCompare(b.releaseDate || '')
     );
 
-    const overdue = combined.filter((i) => i.releaseDate <= TODAY_ISO);
-    const upcoming = combined.filter((i) => i.releaseDate > TODAY_ISO);
-    return { overdue, upcoming };
+    return {
+      overdue: combined.filter((i) => i.releaseDate <= TODAY_ISO),
+      upcoming: combined.filter((i) => i.releaseDate > TODAY_ISO)
+    };
   }, [seriesList, plannerList]);
 
   // --- EKRAN ŁADOWANIA ---
@@ -1003,22 +1208,10 @@ export default function App() {
             className="w-full flex items-center justify-center gap-3 bg-white hover:bg-slate-100 text-slate-900 font-semibold py-2.5 px-4 rounded-xl transition mb-4 shadow"
           >
             <svg className="w-5 h-5" viewBox="0 0 24 24">
-              <path
-                fill="#4285F4"
-                d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-              />
-              <path
-                fill="#34A853"
-                d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-              />
-              <path
-                fill="#FBBC05"
-                d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-              />
-              <path
-                fill="#EA4335"
-                d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-              />
+              <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+              <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+              <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
+              <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
             </svg>
             Zaloguj się przez Google
           </button>
@@ -1035,56 +1228,32 @@ export default function App() {
           <div className="flex bg-slate-950 p-1 rounded-xl mb-4 border border-slate-800">
             <button
               onClick={() => setAuthMode('login')}
-              className={`flex-1 py-1.5 text-sm font-medium rounded-lg transition ${
-                authMode === 'login' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-              }`}
+              className={`flex-1 py-1.5 text-sm font-medium rounded-lg transition ${authMode === 'login' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'}`}
             >
               Zaloguj się
             </button>
             <button
               onClick={() => setAuthMode('register')}
-              className={`flex-1 py-1.5 text-sm font-medium rounded-lg transition ${
-                authMode === 'register' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-              }`}
+              className={`flex-1 py-1.5 text-sm font-medium rounded-lg transition ${authMode === 'register' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'}`}
             >
               Zarejestruj się
             </button>
           </div>
 
           <form onSubmit={handleEmailAuth} className="space-y-3">
-            <input
-              type="email"
-              required
-              placeholder="Adres email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-500"
-            />
-            <input
-              type="password"
-              required
-              placeholder="Hasło"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-500"
-            />
+            <input type="email" required placeholder="Adres email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-500" />
+            <input type="password" required placeholder="Hasło" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-500" />
             {authError && (
               <p className="text-xs text-rose-400 flex items-center gap-1.5">
                 <AlertCircle className="w-4 h-4" /> {authError}
               </p>
             )}
-            <button
-              type="submit"
-              className="w-full bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white font-semibold py-2.5 rounded-xl transition shadow-lg"
-            >
+            <button type="submit" className="w-full bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white font-semibold py-2.5 rounded-xl transition shadow-lg">
               {authMode === 'login' ? 'Wejdź do aplikacji' : 'Utwórz konto'}
             </button>
           </form>
 
-          <button
-            onClick={handleGuestLogin}
-            className="w-full mt-4 text-xs text-slate-400 hover:text-emerald-400 transition"
-          >
+          <button onClick={handleGuestLogin} className="w-full mt-4 text-xs text-slate-400 hover:text-emerald-400 transition">
             Wypróbuj bez rejestracji (tryb gościa)
           </button>
         </div>
@@ -1094,14 +1263,14 @@ export default function App() {
 
   // --- GŁÓWNY INTERFEJS APLIKACJI ---
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col pb-16 md:pb-0">
       {/* TOAST */}
       {toast && (
         <div
-          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl shadow-2xl border flex items-center gap-2 text-sm font-medium transition ${
+          className={`fixed bottom-20 md:bottom-5 right-5 z-50 px-4 py-3 rounded-xl shadow-2xl border flex items-center gap-2 text-sm font-medium transition ${
             toast.type === 'error'
-              ? 'bg-rose-950/90 border-rose-700 text-rose-200'
-              : 'bg-emerald-950/90 border-emerald-700 text-emerald-200'
+              ? 'bg-rose-950/95 border-rose-700 text-rose-200'
+              : 'bg-emerald-950/95 border-emerald-700 text-emerald-200'
           }`}
         >
           {toast.type === 'error' ? <AlertCircle className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
@@ -1110,15 +1279,19 @@ export default function App() {
       )}
 
       {/* NAGŁÓWEK */}
-      <header className="sticky top-0 z-30 bg-slate-900/90 backdrop-blur border-b border-slate-800">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+      <header className="sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-blue-600 flex items-center justify-center shadow">
               <Tv className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h1 className="font-bold text-lg leading-tight">WatchTracker AI</h1>
-              <p className="text-[11px] text-slate-400 hidden sm:block">Filmy, seriale i planer premier</p>
+              <h1 className="font-bold text-base sm:text-lg leading-tight">WatchTracker AI</h1>
+              {roomCode ? (
+                <p className="text-[11px] text-violet-400 font-semibold">Pokój: {roomCode}</p>
+              ) : (
+                <p className="text-[11px] text-slate-400 hidden sm:block">Filmy, seriale i planer premier</p>
+              )}
             </div>
           </div>
 
@@ -1128,6 +1301,7 @@ export default function App() {
               { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
               { id: 'series', label: 'Seriale', icon: Tv },
               { id: 'movies', label: 'Filmy', icon: Film },
+              { id: 'tonight', label: 'Wieczór', icon: Dices },
               { id: 'planner', label: 'Planer', icon: CalendarClock }
             ].map((tab) => {
               const Icon = tab.icon;
@@ -1135,10 +1309,8 @@ export default function App() {
                 <button
                   key={tab.id}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-medium transition ${
-                    activeTab === tab.id
-                      ? 'bg-slate-800 text-emerald-400 shadow-sm'
-                      : 'text-slate-400 hover:text-slate-200'
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition ${
+                    activeTab === tab.id ? 'bg-slate-800 text-emerald-400 shadow-sm' : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   <Icon className="w-4 h-4" />
@@ -1151,55 +1323,64 @@ export default function App() {
           {/* PRZYCISKI AKCJI */}
           <div className="flex items-center gap-2">
             <button
-              onClick={() => {
-                setShowAIModal(true);
-                setAiResult(null);
-                setAiError('');
-              }}
-              className="flex items-center gap-1.5 bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white text-sm font-semibold px-3.5 py-2 rounded-xl transition shadow-lg"
+              onClick={() => setShowRoomModal(true)}
+              title="Wspólna lista (tryb dla dwóch osób)"
+              className={`p-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition ${
+                roomCode
+                  ? 'bg-violet-600/20 border-violet-500 text-violet-300'
+                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+              }`}
             >
-              <Sparkles className="w-4 h-4" />
-              <span className="hidden sm:inline">Dodaj z AI</span>
+              <Users className="w-4 h-4" />
+              <span className="hidden sm:inline">{roomCode ? roomCode : 'Razem'}</span>
             </button>
-            <div className="hidden lg:flex items-center gap-2 pl-2 border-l border-slate-800">
-              <span className="text-xs text-slate-400 max-w-[140px] truncate">
-                {user.displayName || user.email || 'Użytkownik'}
-              </span>
-              <button
-                onClick={handleLogout}
-                title="Wyloguj się"
-                className="p-2 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
-            </div>
+
+            <button
+              onClick={() => {
+                setShowTMDBModal(true);
+                setTmdbError('');
+              }}
+              className="flex items-center gap-1.5 bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white text-sm font-semibold px-3 py-2 rounded-xl transition shadow-lg"
+            >
+              <Plus className="w-4 h-4" />
+              <span className="hidden sm:inline">Dodaj z TMDB</span>
+            </button>
+
+            <button
+              onClick={handleLogout}
+              title="Wyloguj się"
+              className="p-2 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
           </div>
         </div>
-
-        {/* ZAKŁADKI (MOBILE) */}
-        <div className="flex md:hidden border-t border-slate-800 px-2 py-1.5 justify-around bg-slate-900">
-          {[
-            { id: 'dashboard', label: 'Start', icon: LayoutDashboard },
-            { id: 'series', label: 'Seriale', icon: Tv },
-            { id: 'movies', label: 'Filmy', icon: Film },
-            { id: 'planner', label: 'Planer', icon: CalendarClock }
-          ].map((tab) => {
-            const Icon = tab.icon;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-lg text-xs ${
-                  activeTab === tab.id ? 'text-emerald-400 font-medium' : 'text-slate-400'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
       </header>
+
+      {/* DOLNA NAWIGACJA (MOBILE / PWA) */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-900/95 backdrop-blur border-t border-slate-800 flex justify-around py-2">
+        {[
+          { id: 'dashboard', label: 'Start', icon: LayoutDashboard },
+          { id: 'series', label: 'Seriale', icon: Tv },
+          { id: 'movies', label: 'Filmy', icon: Film },
+          { id: 'tonight', label: 'Wieczór', icon: Dices },
+          { id: 'planner', label: 'Planer', icon: CalendarClock }
+        ].map((tab) => {
+          const Icon = tab.icon;
+          return (
+            <button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`flex flex-col items-center gap-0.5 px-2 py-1 text-[11px] ${
+                activeTab === tab.id ? 'text-emerald-400 font-semibold' : 'text-slate-400'
+              }`}
+            >
+              <Icon className="w-5 h-5" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </nav>
 
       {/* ZAWARTOŚĆ */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -1209,20 +1390,14 @@ export default function App() {
             <Sparkles className="w-10 h-10 text-amber-400 mx-auto mb-3" />
             <h2 className="text-xl font-bold mb-2">Twoja biblioteka jest jeszcze pusta</h2>
             <p className="text-slate-400 text-sm max-w-md mx-auto mb-5">
-              Załaduj przykładową listę z Excela (Dexter, Wśród nocnej ciszy, The Office PL, Diagnoza, Zaginiona dziewczyna) lub dodaj pierwszy tytuł za pomocą AI.
+              Załaduj przykładową listę z Excela lub wyszukaj pierwszy film/serial w bazie TMDB (z plakatami i odcinkami).
             </p>
             <div className="flex flex-wrap items-center justify-center gap-3">
-              <button
-                onClick={loadSampleData}
-                className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-5 py-2.5 rounded-xl transition"
-              >
+              <button onClick={loadSampleData} className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-5 py-2.5 rounded-xl transition">
                 Załaduj przykładową listę
               </button>
-              <button
-                onClick={() => setShowAIModal(true)}
-                className="bg-slate-800 hover:bg-slate-700 text-white font-semibold px-5 py-2.5 rounded-xl transition flex items-center gap-2"
-              >
-                <Sparkles className="w-4 h-4 text-blue-400" /> Wyszukaj z AI
+              <button onClick={() => setShowTMDBModal(true)} className="bg-slate-800 hover:bg-slate-700 text-white font-semibold px-5 py-2.5 rounded-xl transition flex items-center gap-2">
+                <Search className="w-4 h-4 text-blue-400" /> Wyszukaj w TMDB
               </button>
             </div>
           </div>
@@ -1257,24 +1432,28 @@ export default function App() {
                 </h2>
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                   {continueWatching.map((s) => (
-                    <div
-                      key={s.id}
-                      className="bg-slate-950 border border-slate-800 rounded-xl p-4 flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-semibold text-sm truncate">{s.title}</p>
-                        <p className="text-xs text-slate-400 mt-0.5">
-                          Następny: <span className="text-amber-400 font-medium">S{s.stats.nextEpisode.season}E{s.stats.nextEpisode.number}</span> • {s.platform}
-                        </p>
-                        <p className="text-[11px] text-slate-500 mt-0.5">
-                          Premiera: {s.stats.nextEpisode.releaseDate || 'brak daty'}
-                        </p>
+                    <div key={s.id} className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        {s.posterUrl ? (
+                          <img src={s.posterUrl} alt={s.title} className="w-11 h-16 object-cover rounded-lg shrink-0" />
+                        ) : (
+                          <div className="w-11 h-16 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
+                            <Tv className="w-4 h-4 text-slate-500" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <p className="font-semibold text-sm truncate">{s.title}</p>
+                          <p className="text-xs text-slate-400 mt-0.5">
+                            <span className="text-amber-400 font-medium">S{s.stats.nextEpisode.season}E{s.stats.nextEpisode.number}</span> • {s.platform}
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate">{s.stats.nextEpisode.title}</p>
+                        </div>
                       </div>
                       <button
                         onClick={() => markNextEpisodeWatched(s)}
-                        className="shrink-0 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-xs font-semibold px-3 py-2 rounded-lg transition flex items-center gap-1"
+                        className="shrink-0 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-xs font-semibold px-2.5 py-2 rounded-lg transition flex items-center gap-1"
                       >
-                        <Check className="w-3.5 h-3.5" /> +1 odc.
+                        <Check className="w-3.5 h-3.5" /> +1
                       </button>
                     </div>
                   ))}
@@ -1293,9 +1472,7 @@ export default function App() {
                     key={p}
                     onClick={() => setPlatformFilter(p)}
                     className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-                      platformFilter === p
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-white'
+                      platformFilter === p ? 'bg-blue-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-white'
                     }`}
                   >
                     {p}
@@ -1309,9 +1486,7 @@ export default function App() {
                     key={st}
                     onClick={() => setStatusFilter(st)}
                     className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-                      statusFilter === st
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-white'
+                      statusFilter === st ? 'bg-emerald-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-white'
                     }`}
                   >
                     {st}
@@ -1346,20 +1521,12 @@ export default function App() {
                         <tr key={s.id} className="hover:bg-slate-800/40 transition">
                           <td className="px-5 py-3 font-medium">{s.title}</td>
                           <td className="px-4 py-3 text-slate-400">{s.platform}</td>
-                          <td className="px-4 py-3 text-slate-300">
-                            {st.watched} / {st.total}
-                          </td>
+                          <td className="px-4 py-3 text-slate-300">{st.watched} / {st.total}</td>
                           <td className="px-4 py-3">
                             <div className="flex items-center gap-2">
                               <div className="flex-1 h-2 bg-slate-800 rounded-full overflow-hidden">
                                 <div
-                                  className={`h-full rounded-full ${
-                                    st.progress === 100
-                                      ? 'bg-emerald-500'
-                                      : st.progress > 0
-                                      ? 'bg-blue-500'
-                                      : 'bg-slate-600'
-                                  }`}
+                                  className={`h-full rounded-full ${st.progress === 100 ? 'bg-emerald-500' : st.progress > 0 ? 'bg-blue-500' : 'bg-slate-600'}`}
                                   style={{ width: `${st.progress}%` }}
                                 />
                               </div>
@@ -1394,11 +1561,7 @@ export default function App() {
                               disabled={seasonCheckLoadingId === s.id}
                               className="inline-flex items-center gap-1 text-xs bg-slate-800 hover:bg-slate-700 text-blue-300 px-2.5 py-1.5 rounded-lg transition disabled:opacity-50"
                             >
-                              {seasonCheckLoadingId === s.id ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <Sparkles className="w-3.5 h-3.5" />
-                              )}
+                              {seasonCheckLoadingId === s.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                               Nowy sezon?
                             </button>
                           </td>
@@ -1429,9 +1592,7 @@ export default function App() {
                       <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                       <XAxis dataKey="platform" stroke="#94a3b8" fontSize={12} />
                       <YAxis stroke="#94a3b8" fontSize={12} />
-                      <Tooltip
-                        contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: 12 }}
-                      />
+                      <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: 12 }} />
                       <Legend />
                       <Bar dataKey="Obejrzane" stackId="a" fill="#10b981" radius={[0, 0, 4, 4]} />
                       <Bar dataKey="Pozostałe" stackId="a" fill="#334155" radius={[4, 4, 0, 0]} />
@@ -1445,22 +1606,12 @@ export default function App() {
                 <div className="h-64">
                   <ResponsiveContainer width="100%" height="100%">
                     <PieChart>
-                      <Pie
-                        data={categoryChartData}
-                        cx="50%"
-                        cy="50%"
-                        innerRadius={55}
-                        outerRadius={85}
-                        paddingAngle={3}
-                        dataKey="value"
-                      >
+                      <Pie data={categoryChartData} cx="50%" cy="50%" innerRadius={55} outerRadius={85} paddingAngle={3} dataKey="value">
                         {categoryChartData.map((_, idx) => (
                           <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
                         ))}
                       </Pie>
-                      <Tooltip
-                        contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: 12 }}
-                      />
+                      <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: 12 }} />
                       <Legend />
                     </PieChart>
                   </ResponsiveContainer>
@@ -1479,17 +1630,12 @@ export default function App() {
                 ) : (
                   <div className="space-y-2.5">
                     {topRated.map((item, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5"
-                      >
+                      <div key={idx} className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5">
                         <div className="flex items-center gap-3 min-w-0">
                           <span className="text-xs font-bold text-slate-500 w-4">#{idx + 1}</span>
                           <div className="min-w-0">
                             <p className="text-sm font-medium truncate">{item.title}</p>
-                            <p className="text-[11px] text-slate-400">
-                              {item.type} • {item.platform}
-                            </p>
+                            <p className="text-[11px] text-slate-400">{item.type} • {item.platform}</p>
                           </div>
                         </div>
                         <span className="flex items-center gap-1 text-amber-400 font-bold text-sm">
@@ -1511,10 +1657,7 @@ export default function App() {
                         <span className="text-amber-400 font-bold">{d.avgRating} / 10</span>
                       </div>
                       <div className="h-2 bg-slate-800 rounded-full overflow-hidden">
-                        <div
-                          className="h-full bg-amber-400 rounded-full"
-                          style={{ width: `${d.avgRating * 10}%` }}
-                        />
+                        <div className="h-full bg-amber-400 rounded-full" style={{ width: `${d.avgRating * 10}%` }} />
                       </div>
                     </div>
                   ))}
@@ -1554,28 +1697,50 @@ export default function App() {
                 const st = getSeriesStats(s);
                 const isOpen = expandedSeriesId === s.id;
                 const seasons = [...new Set((s.episodes || []).map((e) => e.season))].sort((a, b) => a - b);
+                const votes = Array.isArray(s.votes) ? s.votes : [];
+                const voted = votes.includes(user.uid);
 
                 return (
                   <div key={s.id} className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
                     <div
                       onClick={() => setExpandedSeriesId(isOpen ? null : s.id)}
-                      className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4 cursor-pointer hover:bg-slate-800/40 transition"
+                      className="p-4 flex flex-wrap items-center justify-between gap-4 cursor-pointer hover:bg-slate-800/40 transition"
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
-                        {isOpen ? (
-                          <ChevronUp className="w-5 h-5 text-slate-400 shrink-0" />
+                        {s.posterUrl ? (
+                          <img src={s.posterUrl} alt={s.title} className="w-12 h-16 object-cover rounded-lg shrink-0 shadow" />
                         ) : (
-                          <ChevronDown className="w-5 h-5 text-slate-400 shrink-0" />
+                          <div className="w-12 h-16 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
+                            <Tv className="w-5 h-5 text-slate-500" />
+                          </div>
                         )}
                         <div className="min-w-0">
                           <h3 className="font-bold text-base truncate">{s.title}</h3>
                           <p className="text-xs text-slate-400">
-                            {s.platform} • {s.category} • {s.episodeDuration || 45} min/odc. • {st.watched}/{st.total} odc. ({st.progress}%)
+                            {s.platform} • {s.category} • {st.watched}/{st.total} odc. ({st.progress}%)
                           </p>
+                          <div className="w-36 h-1.5 bg-slate-800 rounded-full mt-1.5 overflow-hidden">
+                            <div className="h-full bg-emerald-500" style={{ width: `${st.progress}%` }} />
+                          </div>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                      <div className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                        {roomCode && (
+                          <button
+                            onClick={() => toggleVote('series', s)}
+                            className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1 border ${
+                              voted ? 'bg-violet-600/30 border-violet-500 text-violet-200' : 'bg-slate-950 border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            <ThumbsUp className="w-3.5 h-3.5" /> {votes.length}
+                          </button>
+                        )}
+                        {s.trailerUrl && (
+                          <a href={s.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg transition" title="Zwiastun YouTube">
+                            <Youtube className="w-4 h-4" />
+                          </a>
+                        )}
                         <select
                           value={s.rating || 0}
                           onChange={(e) => updateSeriesField(s.id, 'rating', Number(e.target.value))}
@@ -1583,9 +1748,7 @@ export default function App() {
                         >
                           <option value={0}>Brak oceny</option>
                           {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
-                            <option key={n} value={n}>
-                              ★ {n}/10
-                            </option>
+                            <option key={n} value={n}>★ {n}/10</option>
                           ))}
                         </select>
                         <button
@@ -1593,20 +1756,13 @@ export default function App() {
                           disabled={seasonCheckLoadingId === s.id}
                           className="bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-xs font-medium px-2.5 py-1.5 rounded-lg transition flex items-center gap-1"
                         >
-                          {seasonCheckLoadingId === s.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Sparkles className="w-3.5 h-3.5" />
-                          )}
-                          Sprawdź nowy sezon (AI)
+                          {seasonCheckLoadingId === s.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                          Nowy sezon?
                         </button>
-                        <button
-                          onClick={() => deleteSeries(s.id)}
-                          className="p-1.5 text-slate-500 hover:text-rose-400 transition"
-                          title="Usuń serial"
-                        >
+                        <button onClick={() => deleteSeries(s.id)} className="p-1.5 text-slate-500 hover:text-rose-400 transition" title="Usuń serial">
                           <Trash2 className="w-4 h-4" />
                         </button>
+                        {isOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
                       </div>
                     </div>
 
@@ -1634,29 +1790,26 @@ export default function App() {
                           </button>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-96 overflow-y-auto pr-1">
                           {(s.episodes || []).map((ep) => (
                             <button
                               key={ep.id}
                               onClick={() => toggleEpisodeWatched(s, ep.id)}
-                              className={`flex items-center justify-between p-3 rounded-xl border text-left transition ${
+                              className={`flex items-start gap-2.5 p-3 rounded-xl border text-left transition ${
                                 ep.watched
                                   ? 'bg-emerald-950/30 border-emerald-800/60 text-emerald-200'
                                   : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
                               }`}
                             >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                {ep.watched ? (
-                                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                                ) : (
-                                  <Circle className="w-4 h-4 text-slate-500 shrink-0" />
-                                )}
-                                <div className="min-w-0">
-                                  <p className="text-xs font-semibold truncate">
-                                    S{ep.season}E{ep.number} — {ep.title}
-                                  </p>
-                                  <p className="text-[11px] text-slate-500">{ep.releaseDate || 'Brak daty'}</p>
-                                </div>
+                              {ep.watched ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                              ) : (
+                                <Circle className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold truncate">S{ep.season}E{ep.number} — {ep.title}</p>
+                                <p className="text-[11px] text-slate-500">{ep.releaseDate || 'Brak daty'}</p>
+                                {ep.overview && <p className="text-[11px] text-slate-400 line-clamp-2 mt-1">{ep.overview}</p>}
                               </div>
                             </button>
                           ))}
@@ -1693,56 +1846,195 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {filteredMovies.map((m) => (
-                <div
-                  key={m.id}
-                  className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between gap-4"
-                >
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <h3 className="font-bold text-base">{m.title}</h3>
+              {filteredMovies.map((m) => {
+                const votes = Array.isArray(m.votes) ? m.votes : [];
+                const voted = votes.includes(user.uid);
+                return (
+                  <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden flex flex-col justify-between">
+                    <div className="p-4 flex gap-3">
+                      {m.posterUrl ? (
+                        <img src={m.posterUrl} alt={m.title} className="w-20 h-28 object-cover rounded-xl shrink-0 shadow" />
+                      ) : (
+                        <div className="w-20 h-28 bg-slate-800 rounded-xl flex items-center justify-center shrink-0">
+                          <Film className="w-6 h-6 text-slate-500" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <h3 className="font-bold text-sm leading-snug">{m.title}</h3>
+                          <button onClick={() => deleteMovie(m.id)} className="text-slate-500 hover:text-rose-400 transition">
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                        <p className="text-xs text-slate-400 mt-1">
+                          {m.platform} • {m.category} • {m.releaseYear} • {m.duration} min
+                        </p>
+                        {m.notes && <p className="text-[11px] text-slate-400 mt-1.5 line-clamp-3">{m.notes}</p>}
+                      </div>
+                    </div>
+
+                    <div className="px-4 py-3 bg-slate-950/60 border-t border-slate-800 flex items-center justify-between gap-2">
                       <button
-                        onClick={() => deleteMovie(m.id)}
-                        className="text-slate-500 hover:text-rose-400 transition"
+                        onClick={() => updateMovieField(m.id, 'watched', !m.watched)}
+                        className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 transition ${
+                          m.watched ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                        }`}
                       >
-                        <Trash2 className="w-4 h-4" />
+                        {m.watched ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Circle className="w-3.5 h-3.5" />}
+                        {m.watched ? 'Obejrzany' : 'Do obejrzenia'}
+                      </button>
+
+                      <div className="flex items-center gap-1.5">
+                        {roomCode && (
+                          <button
+                            onClick={() => toggleVote('movies', m)}
+                            className={`px-2 py-1 rounded-lg text-xs flex items-center gap-1 border ${
+                              voted ? 'bg-violet-600/30 border-violet-500 text-violet-200' : 'bg-slate-900 border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            <ThumbsUp className="w-3.5 h-3.5" /> {votes.length}
+                          </button>
+                        )}
+                        {m.trailerUrl && (
+                          <a href={m.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg">
+                            <Youtube className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                        <select
+                          value={m.rating || 0}
+                          onChange={(e) => updateMovieField(m.id, 'rating', Number(e.target.value))}
+                          className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1 text-xs text-amber-400"
+                        >
+                          <option value={0}>Oceń</option>
+                          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                            <option key={n} value={n}>★ {n}/10</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* --- ZAKŁADKA: WIECZÓR (AI REKOMENDACJE + LOSOWANIE) --- */}
+        {activeTab === 'tonight' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-emerald-400" />
+                <h2 className="text-lg font-bold">Co dziś obejrzeć? (AI)</h2>
+              </div>
+              <p className="text-xs text-slate-400">
+                Gemini przeanalizuje Twoje najwyżej ocenione tytuły (8–10/10) i dobierze 3 propozycje na dzisiejszy wieczór.
+              </p>
+
+              <form onSubmit={handleGetRecommendations} className="space-y-3">
+                <input
+                  type="text"
+                  placeholder="Na co masz ochotę? (np. mroczny kryminał, lekka komedia)"
+                  value={recMood}
+                  onChange={(e) => setRecMood(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-500"
+                />
+                <div className="grid grid-cols-2 gap-3">
+                  <select value={recPlatform} onChange={(e) => setRecPlatform(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                    <option value="Wszystkie">Dowolna platforma</option>
+                    {PLATFORMS.map((p) => <option key={p}>{p}</option>)}
+                  </select>
+                  <input
+                    type="number"
+                    placeholder="Max czas (min)"
+                    value={recMaxMin}
+                    onChange={(e) => setRecMaxMin(e.target.value)}
+                    className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={recLoading}
+                  className="w-full bg-gradient-to-r from-emerald-500 to-blue-600 text-white font-semibold py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {recLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                  Zaproponuj 3 tytuły
+                </button>
+              </form>
+
+              {recError && <p className="text-xs text-rose-400">{recError}</p>}
+
+              <div className="space-y-3">
+                {recResults.map((rec, idx) => (
+                  <div key={idx} className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="text-[11px] font-bold uppercase text-emerald-400">{rec.type} • {rec.platform}</span>
+                        <h3 className="font-bold text-sm">{rec.title}</h3>
+                        <p className="text-[11px] text-slate-400">{rec.duration}</p>
+                      </div>
+                      <button
+                        onClick={() => {
+                          setTmdbQuery(rec.title);
+                          setShowTMDBModal(true);
+                          handleTMDBSearch(null, rec.title);
+                        }}
+                        className="text-xs bg-slate-800 hover:bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg transition shrink-0"
+                      >
+                        Znajdź w TMDB
                       </button>
                     </div>
-                    <p className="text-xs text-slate-400 mt-1">
-                      {m.platform} • {m.category} • {m.releaseYear} • {m.duration} min
-                    </p>
-                    {m.notes && <p className="text-xs text-slate-400 mt-2 italic">{m.notes}</p>}
+                    <p className="text-xs text-slate-300">{rec.reason}</p>
                   </div>
+                ))}
+              </div>
+            </section>
 
-                  <div className="flex items-center justify-between pt-3 border-t border-slate-800">
-                    <button
-                      onClick={() => updateMovieField(m.id, 'watched', !m.watched)}
-                      className={`text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition ${
-                        m.watched
-                          ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                      }`}
-                    >
-                      {m.watched ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Circle className="w-3.5 h-3.5" />}
-                      {m.watched ? 'Obejrzany' : 'Do obejrzenia'}
-                    </button>
-
-                    <select
-                      value={m.rating || 0}
-                      onChange={(e) => updateMovieField(m.id, 'rating', Number(e.target.value))}
-                      className="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-amber-400"
-                    >
-                      <option value={0}>Oceń</option>
-                      {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
-                        <option key={n} value={n}>
-                          ★ {n}/10
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+            <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 flex flex-col justify-between">
+              <div className="space-y-4">
+                <div className="flex items-center gap-2">
+                  <Dices className="w-5 h-5 text-amber-400" />
+                  <h2 className="text-lg font-bold">Losowanie wieczorne</h2>
                 </div>
-              ))}
-            </div>
+                <p className="text-xs text-slate-400">Nie możesz się zdecydować? Wylosuj 1 nieobejrzany tytuł ze swojej biblioteki.</p>
+
+                <div className="flex gap-2">
+                  <select value={randomPlatform} onChange={(e) => setRandomPlatform(e.target.value)} className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                    <option value="Wszystkie">Wszystkie platformy</option>
+                    {PLATFORMS.map((p) => <option key={p}>{p}</option>)}
+                  </select>
+                  <button onClick={handleRandomPick} className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-5 py-2 rounded-xl text-sm flex items-center gap-2 transition">
+                    <Dices className="w-4 h-4" /> Losuj!
+                  </button>
+                </div>
+
+                {randomPick && (
+                  <div className="bg-gradient-to-br from-slate-950 to-slate-900 border border-amber-500/40 rounded-2xl p-5 flex gap-4 items-center">
+                    {randomPick.posterUrl ? (
+                      <img src={randomPick.posterUrl} alt={randomPick.title} className="w-20 h-28 object-cover rounded-xl shadow-lg" />
+                    ) : (
+                      <div className="w-20 h-28 bg-slate-800 rounded-xl flex items-center justify-center">
+                        <Clapperboard className="w-7 h-7 text-amber-400" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <span className="text-[11px] uppercase font-bold text-amber-400">Wylosowano na dziś</span>
+                      <h3 className="text-lg font-bold mt-0.5">{randomPick.title}</h3>
+                      <p className="text-xs text-slate-400 mt-1">{randomPick.mediaLabel} • {randomPick.platform} • {randomPick.info}</p>
+                      {randomPick.trailerUrl && (
+                        <a href={randomPick.trailerUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs text-rose-400 hover:underline mt-2">
+                          <Youtube className="w-4 h-4" /> Obejrzyj zwiastun
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs text-slate-400">
+                <strong className="text-violet-300">Wskazówka (Tryb wspólny):</strong> Kliknij przycisk <strong>Razem</strong> w górnym pasku, żeby utworzyć wspólny pokój z drugą osobą i głosować (👍) na filmy przed seansem.
+              </div>
+            </section>
           </div>
         )}
 
@@ -1766,27 +2058,11 @@ export default function App() {
                 onChange={(e) => setNewPlanner({ ...newPlanner, title: e.target.value })}
                 className="sm:col-span-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-emerald-500"
               />
-              <select
-                value={newPlanner.platform}
-                onChange={(e) => setNewPlanner({ ...newPlanner, platform: e.target.value })}
-                className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-              >
-                {PLATFORMS.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
+              <select value={newPlanner.platform} onChange={(e) => setNewPlanner({ ...newPlanner, platform: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                {PLATFORMS.map((p) => <option key={p} value={p}>{p}</option>)}
               </select>
-              <input
-                type="date"
-                value={newPlanner.releaseDate}
-                onChange={(e) => setNewPlanner({ ...newPlanner, releaseDate: e.target.value })}
-                className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-              />
-              <button
-                type="submit"
-                className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-xl px-4 py-2 text-sm transition flex items-center justify-center gap-1"
-              >
+              <input type="date" value={newPlanner.releaseDate} onChange={(e) => setNewPlanner({ ...newPlanner, releaseDate: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm" />
+              <button type="submit" className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-xl px-4 py-2 text-sm transition flex items-center justify-center gap-1">
                 <CalendarPlus className="w-4 h-4" /> Dodaj
               </button>
             </form>
@@ -1796,30 +2072,19 @@ export default function App() {
                 <Clock className="w-4 h-4" /> Już wyszło, do nadrobienia ({plannerSections.overdue.length})
               </h2>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {plannerSections.overdue.map((item) => (
-                  <div
-                    key={item.id}
-                    className="bg-amber-950/20 border border-amber-500/30 rounded-xl p-4 flex items-center justify-between gap-3"
-                  >
+                {plannerSections.overdue.slice(0, 20).map((item) => (
+                  <div key={item.id} className="bg-amber-950/20 border border-amber-500/30 rounded-xl p-4 flex items-center justify-between gap-3">
                     <div>
                       <p className="font-semibold text-sm">{item.title}</p>
-                      <p className="text-xs text-slate-400">
-                        {item.platform} • Premiera: {item.releaseDate}
-                      </p>
+                      <p className="text-xs text-slate-400">{item.platform} • Premiera: {item.releaseDate}</p>
                       {item.note && <p className="text-[11px] text-amber-300/80 mt-0.5">{item.note}</p>}
                     </div>
                     {item.isCustom ? (
-                      <button
-                        onClick={() => deletePlannerItem(item.id)}
-                        className="text-slate-500 hover:text-rose-400 p-1.5"
-                      >
+                      <button onClick={() => deletePlannerItem(item.id)} className="text-slate-500 hover:text-rose-400 p-1.5">
                         <Trash2 className="w-4 h-4" />
                       </button>
                     ) : (
-                      <button
-                        onClick={() => toggleEpisodeWatched(item.series, item.episodeId)}
-                        className="bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white text-xs font-medium px-3 py-1.5 rounded-lg transition"
-                      >
+                      <button onClick={() => toggleEpisodeWatched(item.series, item.episodeId)} className="bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">
                         Obejrzane
                       </button>
                     )}
@@ -1833,23 +2098,15 @@ export default function App() {
                 <CalendarClock className="w-4 h-4" /> Nadchodzące premiery ({plannerSections.upcoming.length})
               </h2>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {plannerSections.upcoming.map((item) => (
-                  <div
-                    key={item.id}
-                    className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center justify-between gap-3"
-                  >
+                {plannerSections.upcoming.slice(0, 20).map((item) => (
+                  <div key={item.id} className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center justify-between gap-3">
                     <div>
                       <p className="font-semibold text-sm">{item.title}</p>
-                      <p className="text-xs text-slate-400">
-                        {item.platform} • Premiera: <span className="text-violet-300">{item.releaseDate}</span>
-                      </p>
+                      <p className="text-xs text-slate-400">{item.platform} • Premiera: <span className="text-violet-300">{item.releaseDate}</span></p>
                       {item.note && <p className="text-[11px] text-slate-500 mt-0.5">{item.note}</p>}
                     </div>
                     {item.isCustom && (
-                      <button
-                        onClick={() => deletePlannerItem(item.id)}
-                        className="text-slate-500 hover:text-rose-400 p-1.5"
-                      >
+                      <button onClick={() => deletePlannerItem(item.id)} className="text-slate-500 hover:text-rose-400 p-1.5">
                         <Trash2 className="w-4 h-4" />
                       </button>
                     )}
@@ -1861,93 +2118,108 @@ export default function App() {
         )}
       </main>
 
-      {/* --- MODAL: DODAJ Z AI --- */}
-      {showAIModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-4">
+      {/* --- MODAL: WYSZUKIWARKA TMDB --- */}
+      {showTMDBModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-4 max-h-[90vh] flex flex-col">
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-bold flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-emerald-400" /> Wyszukaj z Gemini AI
+                <Film className="w-5 h-5 text-emerald-400" /> Wyszukaj w TMDB (plakaty i odcinki)
               </h2>
-              <button onClick={() => setShowAIModal(false)} className="text-slate-400 hover:text-white">
+              <button onClick={() => setShowTMDBModal(false)} className="text-slate-400 hover:text-white">
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleAISearch} className="flex gap-2">
+            <form onSubmit={handleTMDBSearch} className="flex gap-2">
               <input
                 type="text"
                 required
-                placeholder="Wpisz tytuł serialu lub filmu (np. Severance, Diuna 2)..."
-                value={aiQuery}
-                onChange={(e) => setAiQuery(e.target.value)}
+                placeholder="Wpisz tytuł filmu lub serialu (np. Dexter, Diuna, Severance)..."
+                value={tmdbQuery}
+                onChange={(e) => setTmdbQuery(e.target.value)}
                 className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-500"
               />
               <button
                 type="submit"
-                disabled={aiLoading}
-                className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold px-4 py-2.5 rounded-xl text-sm flex items-center gap-2 transition"
+                disabled={tmdbLoading}
+                className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold px-4 py-2.5 rounded-xl text-sm flex items-center gap-2"
               >
-                {aiLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                {tmdbLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
                 Szukaj
               </button>
             </form>
 
-            {aiError && <p className="text-xs text-rose-400">{aiError}</p>}
+            {tmdbError && <p className="text-xs text-rose-400">{tmdbError}</p>}
 
-            {aiResult && (
-              <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <span className="text-[11px] uppercase font-bold text-emerald-400">{aiResult.type}</span>
-                    <h3 className="text-base font-bold">{aiResult.title}</h3>
-                    <p className="text-xs text-slate-400">
-                      {aiResult.platform} • {aiResult.category} • {aiResult.releaseYear}
-                    </p>
-                  </div>
-                  <div className="text-right text-xs text-slate-300">
-                    {aiResult.type === 'Serial' ? (
-                      <>
-                        <p>{aiResult.seasons} sezon(y)</p>
-                        <p>{aiResult.episodes} odcinków</p>
-                      </>
-                    ) : (
-                      <p>{aiResult.duration} min</p>
-                    )}
-                  </div>
-                </div>
-                <p className="text-xs text-slate-300">{aiResult.description}</p>
-                {aiResult.seasonStatus && (
-                  <div className="bg-blue-950/40 border border-blue-800/50 rounded-lg p-2.5 text-xs text-blue-200">
-                    <strong>Status / Nowy sezon:</strong> {aiResult.seasonStatus}
-                  </div>
-                )}
-                <div className="flex flex-wrap gap-2 pt-2">
-                  <button
-                    onClick={handleSaveAIResult}
-                    className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2 rounded-xl text-sm transition"
-                  >
-                    Dodaj do biblioteki
-                  </button>
-                  {aiResult.upcomingDate && (
-                    <button
-                      onClick={() =>
-                        addPlannerItem({
-                          title: `${aiResult.title} — premiera`,
-                          type: aiResult.type,
-                          platform: aiResult.platform,
-                          releaseDate: aiResult.upcomingDate,
-                          note: aiResult.seasonStatus,
-                          source: 'Gemini AI'
-                        })
-                      }
-                      className="bg-violet-600 hover:bg-violet-500 text-white font-semibold px-3 py-2 rounded-xl text-sm transition flex items-center gap-1"
-                    >
-                      <CalendarPlus className="w-4 h-4" /> Do planera
-                    </button>
+            <div className="overflow-y-auto space-y-2.5 pr-1">
+              {tmdbResults.map((item) => (
+                <div key={`${item.mediaType}_${item.tmdbId}`} className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex items-center gap-3">
+                  {item.posterUrl ? (
+                    <img src={item.posterUrl} alt={item.title} className="w-14 h-20 object-cover rounded-lg shrink-0" />
+                  ) : (
+                    <div className="w-14 h-20 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
+                      <Film className="w-5 h-5 text-slate-500" />
+                    </div>
                   )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-slate-800 text-emerald-400">
+                        {item.mediaType === 'tv' ? 'Serial' : 'Film'}
+                      </span>
+                      <span className="text-xs text-slate-400">{item.releaseYear}</span>
+                      {item.voteAverage > 0 && <span className="text-xs text-amber-400">★ {item.voteAverage}</span>}
+                    </div>
+                    <h3 className="font-bold text-sm truncate mt-0.5">{item.title}</h3>
+                    <p className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">{item.overview || 'Brak opisu po polsku.'}</p>
+                  </div>
+                  <button
+                    onClick={() => handleAddFromTMDB(item)}
+                    disabled={tmdbAddingId === item.tmdbId}
+                    className="shrink-0 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-3 py-2 rounded-lg flex items-center gap-1"
+                  >
+                    {tmdbAddingId === item.tmdbId ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                    Dodaj
+                  </button>
                 </div>
-              </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- MODAL: WSPÓLNY POKÓJ --- */}
+      {showRoomModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold flex items-center gap-2">
+                <Users className="w-5 h-5 text-violet-400" /> Wspólna lista (dla 2 osób)
+              </h2>
+              <button onClick={() => setShowRoomModal(false)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-400">
+              Wpisz dowolny kod pokoju (np. <strong>RAZEM2026</strong>). Gdy druga osoba wpisze ten sam kod na swoim telefonie, będziecie widzieć wspólną bibliotekę i głosować (👍) na filmy.
+            </p>
+            <form onSubmit={joinRoom} className="flex gap-2">
+              <input
+                type="text"
+                required
+                placeholder="Kod pokoju (np. RAZEM2026)"
+                value={roomInput}
+                onChange={(e) => setRoomInput(e.target.value)}
+                className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2 text-sm uppercase"
+              />
+              <button type="submit" className="bg-violet-600 hover:bg-violet-500 text-white font-semibold px-4 py-2 rounded-xl text-sm">
+                Dołącz
+              </button>
+            </form>
+            {roomCode && (
+              <button onClick={leaveRoom} className="w-full bg-slate-800 hover:bg-slate-700 text-rose-300 text-xs font-semibold py-2.5 rounded-xl">
+                Opuść pokój ({roomCode}) i wróć do prywatnej listy
+              </button>
             )}
           </div>
         </div>
@@ -1969,9 +2241,7 @@ export default function App() {
               <p className="font-bold text-emerald-400 text-sm">{seasonCheckResult.headline}</p>
               <p className="text-xs text-slate-300">{seasonCheckResult.details}</p>
               {seasonCheckResult.releaseDate && (
-                <p className="text-xs text-amber-400 font-medium">
-                  Przewidywana data: {seasonCheckResult.releaseDate}
-                </p>
+                <p className="text-xs text-amber-400 font-medium">Przewidywana data: {seasonCheckResult.releaseDate}</p>
               )}
             </div>
             <div className="flex gap-2">
@@ -1993,10 +2263,7 @@ export default function App() {
                   <CalendarPlus className="w-4 h-4" /> Dodaj do planera
                 </button>
               )}
-              <button
-                onClick={() => setSeasonCheckResult(null)}
-                className="flex-1 bg-slate-800 hover:bg-slate-700 text-white font-semibold py-2 rounded-xl text-sm"
-              >
+              <button onClick={() => setSeasonCheckResult(null)} className="flex-1 bg-slate-800 hover:bg-slate-700 text-white font-semibold py-2 rounded-xl text-sm">
                 Zamknij
               </button>
             </div>
@@ -2007,92 +2274,39 @@ export default function App() {
       {/* --- MODAL: RĘCZNE DODAWANIE SERIALU --- */}
       {showManualSeriesModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <form
-            onSubmit={addManualSeries}
-            className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-3"
-          >
+          <form onSubmit={addManualSeries} className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-3">
             <div className="flex items-center justify-between mb-1">
               <h2 className="font-bold text-lg">Dodaj serial</h2>
               <button type="button" onClick={() => setShowManualSeriesModal(false)} className="text-slate-400">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <input
-              type="text"
-              required
-              placeholder="Tytuł serialu"
-              value={newSeries.title}
-              onChange={(e) => setNewSeries({ ...newSeries, title: e.target.value })}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-            />
+            <input type="text" required placeholder="Tytuł serialu" value={newSeries.title} onChange={(e) => setNewSeries({ ...newSeries, title: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm" />
             <div className="grid grid-cols-2 gap-3">
-              <select
-                value={newSeries.platform}
-                onChange={(e) => setNewSeries({ ...newSeries, platform: e.target.value })}
-                className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-              >
-                {PLATFORMS.map((p) => (
-                  <option key={p}>{p}</option>
-                ))}
+              <select value={newSeries.platform} onChange={(e) => setNewSeries({ ...newSeries, platform: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                {PLATFORMS.map((p) => <option key={p}>{p}</option>)}
               </select>
-              <select
-                value={newSeries.category}
-                onChange={(e) => setNewSeries({ ...newSeries, category: e.target.value })}
-                className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-              >
-                {CATEGORIES.map((c) => (
-                  <option key={c}>{c}</option>
-                ))}
+              <select value={newSeries.category} onChange={(e) => setNewSeries({ ...newSeries, category: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
               </select>
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div>
                 <label className="text-[11px] text-slate-400">Sezon</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={newSeries.season}
-                  onChange={(e) => setNewSeries({ ...newSeries, season: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-sm"
-                />
+                <input type="number" min={1} value={newSeries.season} onChange={(e) => setNewSeries({ ...newSeries, season: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-sm" />
               </div>
               <div>
                 <label className="text-[11px] text-slate-400">Odcinków</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={newSeries.episodeCount}
-                  onChange={(e) => setNewSeries({ ...newSeries, episodeCount: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-sm"
-                />
+                <input type="number" min={1} value={newSeries.episodeCount} onChange={(e) => setNewSeries({ ...newSeries, episodeCount: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-sm" />
               </div>
               <div>
                 <label className="text-[11px] text-slate-400">Min / odc.</label>
-                <input
-                  type="number"
-                  min={10}
-                  value={newSeries.episodeDuration}
-                  onChange={(e) => setNewSeries({ ...newSeries, episodeDuration: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-sm"
-                />
+                <input type="number" min={10} value={newSeries.episodeDuration} onChange={(e) => setNewSeries({ ...newSeries, episodeDuration: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-sm" />
               </div>
             </div>
-            <input
-              type="date"
-              value={newSeries.releaseDate}
-              onChange={(e) => setNewSeries({ ...newSeries, releaseDate: e.target.value })}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-            />
-            <textarea
-              placeholder="Uwagi (opcjonalnie)"
-              value={newSeries.notes}
-              onChange={(e) => setNewSeries({ ...newSeries, notes: e.target.value })}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm h-20"
-            />
-            <button
-              type="submit"
-              className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-xl text-sm"
-            >
+            <input type="date" value={newSeries.releaseDate} onChange={(e) => setNewSeries({ ...newSeries, releaseDate: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm" />
+            <textarea placeholder="Uwagi (opcjonalnie)" value={newSeries.notes} onChange={(e) => setNewSeries({ ...newSeries, notes: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm h-20" />
+            <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-xl text-sm">
               Zapisz serial
             </button>
           </form>
@@ -2102,70 +2316,28 @@ export default function App() {
       {/* --- MODAL: RĘCZNE DODAWANIE FILMU --- */}
       {showManualMovieModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <form
-            onSubmit={addManualMovie}
-            className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-3"
-          >
+          <form onSubmit={addManualMovie} className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-3">
             <div className="flex items-center justify-between mb-1">
               <h2 className="font-bold text-lg">Dodaj film</h2>
               <button type="button" onClick={() => setShowManualMovieModal(false)} className="text-slate-400">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <input
-              type="text"
-              required
-              placeholder="Tytuł filmu"
-              value={newMovie.title}
-              onChange={(e) => setNewMovie({ ...newMovie, title: e.target.value })}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-            />
+            <input type="text" required placeholder="Tytuł filmu" value={newMovie.title} onChange={(e) => setNewMovie({ ...newMovie, title: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm" />
             <div className="grid grid-cols-2 gap-3">
-              <select
-                value={newMovie.platform}
-                onChange={(e) => setNewMovie({ ...newMovie, platform: e.target.value })}
-                className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-              >
-                {PLATFORMS.map((p) => (
-                  <option key={p}>{p}</option>
-                ))}
+              <select value={newMovie.platform} onChange={(e) => setNewMovie({ ...newMovie, platform: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                {PLATFORMS.map((p) => <option key={p}>{p}</option>)}
               </select>
-              <select
-                value={newMovie.category}
-                onChange={(e) => setNewMovie({ ...newMovie, category: e.target.value })}
-                className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-              >
-                {CATEGORIES.map((c) => (
-                  <option key={c}>{c}</option>
-                ))}
+              <select value={newMovie.category} onChange={(e) => setNewMovie({ ...newMovie, category: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
               </select>
             </div>
             <div className="grid grid-cols-2 gap-3">
-              <input
-                type="text"
-                placeholder="Rok (np. 2026)"
-                value={newMovie.releaseYear}
-                onChange={(e) => setNewMovie({ ...newMovie, releaseYear: e.target.value })}
-                className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-              />
-              <input
-                type="number"
-                placeholder="Czas (min)"
-                value={newMovie.duration}
-                onChange={(e) => setNewMovie({ ...newMovie, duration: e.target.value })}
-                className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm"
-              />
+              <input type="text" placeholder="Rok (np. 2026)" value={newMovie.releaseYear} onChange={(e) => setNewMovie({ ...newMovie, releaseYear: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm" />
+              <input type="number" placeholder="Czas (min)" value={newMovie.duration} onChange={(e) => setNewMovie({ ...newMovie, duration: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm" />
             </div>
-            <textarea
-              placeholder="Uwagi (opcjonalnie)"
-              value={newMovie.notes}
-              onChange={(e) => setNewMovie({ ...newMovie, notes: e.target.value })}
-              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm h-20"
-            />
-            <button
-              type="submit"
-              className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-xl text-sm"
-            >
+            <textarea placeholder="Uwagi (opcjonalnie)" value={newMovie.notes} onChange={(e) => setNewMovie({ ...newMovie, notes: e.target.value })} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm h-20" />
+            <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-xl text-sm">
               Zapisz film
             </button>
           </form>
