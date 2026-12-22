@@ -293,9 +293,9 @@ async function getTMDBDetails(tmdbId, mediaType) {
     }
   }
   const trailer =
-    videos.find((v) => v.site === 'YouTube' && v.type === 'Trailer') ||
-    videos.find((v) => v.site === 'YouTube');
-  const trailerUrl = trailer ? `https://www.youtube.com/watch?v=${trailer.key}` : '';
+    videos.find((v) => v.site === 'Play' && v.type === 'Trailer') ||
+    videos.find((v) => v.site === 'Play');
+  const trailerUrl = trailer ? `https://www.Play.com/watch?v=${trailer.key}` : '';
 
   const plProviders = d['watch/providers']?.results?.PL?.flatrate || [];
   const providerNames = plProviders.map((p) => p.provider_name.toLowerCase());
@@ -1736,8 +1736,8 @@ export default function App() {
                           </button>
                         )}
                         {s.trailerUrl && (
-                          <a href={s.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg transition" title="Zwiastun YouTube">
-                            <Youtube className="w-4 h-4" />
+                          <a href={s.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg transition" title="Zwiastun Play">
+                            <Play className="w-4 h-4" />
                           </a>
                         )}
                         <select
@@ -1896,7 +1896,7 @@ export default function App() {
                         )}
                         {m.trailerUrl && (
                           <a href={m.trailerUrl} target="_blank" rel="noreferrer" className="p-1.5 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg">
-                            <Youtube className="w-3.5 h-3.5" />
+                            <Play className="w-3.5 h-3.5" />
                           </a>
                         )}
                         <select
@@ -2022,7 +2022,7 @@ export default function App() {
                       <p className="text-xs text-slate-400 mt-1">{randomPick.mediaLabel} • {randomPick.platform} • {randomPick.info}</p>
                       {randomPick.trailerUrl && (
                         <a href={randomPick.trailerUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs text-rose-400 hover:underline mt-2">
-                          <Youtube className="w-4 h-4" /> Obejrzyj zwiastun
+                          <Play className="w-4 h-4" /> Obejrzyj zwiastun
                         </a>
                       )}
                     </div>
