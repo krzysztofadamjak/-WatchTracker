@@ -15,7 +15,6 @@ import {
   getFirestore,
   collection,
   doc,
-  setDoc,
   addDoc,
   updateDoc,
   deleteDoc,
@@ -38,7 +37,6 @@ import {
   ChevronDown,
   ChevronUp,
   Play,
-  RefreshCw,
   AlertCircle,
   Check,
   X,
@@ -46,9 +44,7 @@ import {
   Award,
   Filter,
   Loader2,
-  CalendarPlus,
-  Edit3,
-  ExternalLink
+  CalendarPlus
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -105,14 +101,14 @@ const CATEGORIES = [
 const STATUSES = ['Wszystkie', 'Ukończony', 'W trakcie', 'Do obejrzenia'];
 
 const PIE_COLORS = [
-  '#10b981', // emerald
-  '#3b82f6', // blue
-  '#f59e0b', // amber
-  '#8b5cf6', // violet
-  '#ec4899', // pink
-  '#06b6d4', // cyan
-  '#f97316', // orange
-  '#64748b'  // slate
+  '#10b981',
+  '#3b82f6',
+  '#f59e0b',
+  '#8b5cf6',
+  '#ec4899',
+  '#06b6d4',
+  '#f97316',
+  '#64748b'
 ];
 
 const TODAY_ISO = new Date().toISOString().split('T')[0];
@@ -222,27 +218,113 @@ function formatHours(minutes) {
   return hrs < 10 ? hrs.toFixed(1) : Math.round(hrs).toString();
 }
 
-// --- GEMINI API Z EXPONENTIAL BACKOFF ---
-async function callGeminiAPI(payload, retries = 3) {
-const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
+// --- GEMINI API: AUTO-DISCOVERY + SMART FALLBACK ---
+let cachedGeminiModels = null;
 
-  for (let i = 0; i < retries; i++) {
-    try {
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+async function getAvailableGeminiModels(apiKey) {
+  if (cachedGeminiModels && cachedGeminiModels.length > 0) return cachedGeminiModels;
+
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+
+    const valid = (data.models || [])
+      .filter(
+        (m) =>
+          m.supportedGenerationMethods?.includes('generateContent') &&
+          m.name.includes('gemini') &&
+          !m.name.includes('embedding') &&
+          !m.name.includes('tts') &&
+          !m.name.includes('image') &&
+          !m.name.includes('vision')
+      )
+      .map((m) => m.name.replace('models/', ''));
+
+    valid.sort((a, b) => {
+      const score = (name) => {
+        let s = 0;
+        if (name.includes('flash')) s += 100;
+        if (name.includes('3.')) s += 50;
+        else if (name.includes('2.5')) s += 40;
+        else if (name.includes('2.0')) s += 30;
+        else if (name.includes('1.5')) s += 20;
+        if (name.includes('lite')) s -= 5;
+        return s;
+      };
+      return score(b) - score(a);
+    });
+
+    if (valid.length > 0) {
+      cachedGeminiModels = valid;
+      console.log('Wykryte modele Gemini dla Twojego klucza:', cachedGeminiModels);
+      return cachedGeminiModels;
+    }
+  } catch (err) {
+    console.warn('Nie udało się pobrać listy modeli, używam listy zapasowej:', err);
+  }
+
+  return ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-pro'];
+}
+
+async function callGeminiSmart(userPrompt, systemInstructionText) {
+  const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('Brak klucza VITE_GEMINI_API_KEY w ustawieniach Vercel.');
+  }
+
+  const models = await getAvailableGeminiModels(apiKey);
+
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+    const payloads = [
+      {
+        contents: [{ parts: [{ text: userPrompt }] }],
+        tools: [{ google_search: {} }],
+        systemInstruction: { parts: [{ text: systemInstructionText }] }
+      },
+      {
+        contents: [{ parts: [{ text: `${systemInstructionText}\n\n${userPrompt}` }] }]
       }
-      return await response.json();
-    } catch (err) {
-      if (i === retries - 1) throw err;
-      await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, i)));
+    ];
+
+    for (const body of payloads) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+
+        if (res.status === 404 || res.status === 429) {
+          console.warn(`Model ${model} zwrócił ${res.status}, próbuję kolejny...`);
+          break;
+        }
+
+        if (!res.ok) {
+          console.warn(`Model ${model} zwrócił ${res.status}, próbuję tryb bez narzędzi...`);
+          continue;
+        }
+
+        const data = await res.json();
+        const text =
+          data?.candidates?.[0]?.content?.parts
+            ?.map((p) => p.text || '')
+            .join('')
+            .trim() || '';
+
+        if (text) {
+          console.log(`Sukces! Odpowiedź z modelu: ${model}`);
+          return text;
+        }
+      } catch (err) {
+        console.warn(`Błąd sieci dla modelu ${model}:`, err);
+      }
     }
   }
+
+  throw new Error('Żaden z dostępnych modeli Gemini nie odpowiedział poprawnie.');
 }
 
 async function fetchMediaInfoWithAI(query) {
@@ -262,20 +344,18 @@ Format JSON:
   "upcomingDate": "YYYY-MM-DD jeśli znana przyszła premiera, w przeciwnym razie pusty string"
 }`;
 
-  const result = await callGeminiAPI({
-    contents: [{ parts: [{ text: `Znajdź informacje o tytule: "${query}". Dzisiejsza data to ${TODAY_ISO}.` }] }],
-    tools: [{ google_search: {} }],
-    systemInstruction: { parts: [{ text: systemInstruction }] }
-  });
+  const rawText = await callGeminiSmart(
+    `Znajdź informacje o tytule: "${query}". Dzisiejsza data to ${TODAY_ISO}.`,
+    systemInstruction
+  );
 
-  const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) throw new Error('Nie udało się odczytać danych z odpowiedzi AI.');
+  if (!jsonMatch) throw new Error('Nie udało się odczytać danych JSON z odpowiedzi AI.');
   return JSON.parse(jsonMatch[0]);
 }
 
 async function checkNewSeasonWithAI(title) {
-  const systemInstruction = `Sprawdź aktualny status kontynuacji serialu "${title}" (dzisiejsza data to ${TODAY_ISO}). Zwróć WYŁĄCZNIE poprawny obiekt JSON:
+  const systemInstruction = `Sprawdź aktualny status kontynuacji serialu "${title}" (dzisiejsza data to ${TODAY_ISO}). Zwróć WYŁĄCZNIE poprawny obiekt JSON bez żadnego dodatkowego tekstu:
 {
   "hasUpdate": true lub false,
   "headline": "Krótki nagłówek po polsku (np. Potwierdzony sezon 3 / Brak informacji o nowym sezonie)",
@@ -284,13 +364,11 @@ async function checkNewSeasonWithAI(title) {
   "suggestedPlannerTitle": "Np. ${title} — premiera nowego sezonu"
 }`;
 
-  const result = await callGeminiAPI({
-    contents: [{ parts: [{ text: `Sprawdź czy serial "${title}" ma nowy sezon albo kiedy będzie jego premiera.` }] }],
-    tools: [{ google_search: {} }],
-    systemInstruction: { parts: [{ text: systemInstruction }] }
-  });
+  const rawText = await callGeminiSmart(
+    `Sprawdź czy serial "${title}" ma nowy sezon albo kiedy będzie jego premiera.`,
+    systemInstruction
+  );
 
-  const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   const jsonMatch = rawText.match(/\{[\s\S]*\}/);
   if (!jsonMatch) throw new Error('Nie udało się odczytać odpowiedzi AI.');
   return JSON.parse(jsonMatch[0]);
@@ -677,7 +755,8 @@ export default function App() {
       const data = await fetchMediaInfoWithAI(aiQuery.trim());
       setAiResult(data);
     } catch (err) {
-      setAiError('Nie udało się pobrać danych z Gemini AI. Spróbuj ponownie.');
+      console.error('Błąd Gemini AI:', err);
+      setAiError(err.message || 'Nie udało się pobrać danych z Gemini AI. Spróbuj ponownie.');
     } finally {
       setAiLoading(false);
     }
@@ -736,6 +815,7 @@ export default function App() {
       const res = await checkNewSeasonWithAI(series.title);
       setSeasonCheckResult({ series, ...res });
     } catch (err) {
+      console.error('Błąd sprawdzania sezonu:', err);
       showToast('Nie udało się sprawdzić statusu nowego sezonu.', 'error');
     } finally {
       setSeasonCheckLoadingId(null);
@@ -1339,7 +1419,6 @@ export default function App() {
 
             {/* WYKRESY */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Słupkowy skumulowany */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
                 <h3 className="text-sm font-bold mb-4 flex items-center gap-2">
                   <TrendingUp className="w-4 h-4 text-blue-400" /> Odcinki wg platformy
@@ -1361,7 +1440,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Kołowy - kategorie */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
                 <h3 className="text-sm font-bold mb-4">Podział na kategorie</h3>
                 <div className="h-64">
@@ -1671,7 +1749,6 @@ export default function App() {
         {/* --- ZAKŁADKA: PLANER --- */}
         {activeTab === 'planner' && (
           <div className="space-y-6">
-            {/* Szybkie dodawanie */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1714,7 +1791,6 @@ export default function App() {
               </button>
             </form>
 
-            {/* JUŻ WYSZŁO, DO NADROBIENIA */}
             <section className="space-y-3">
               <h2 className="text-base font-bold text-amber-400 flex items-center gap-2">
                 <Clock className="w-4 h-4" /> Już wyszło, do nadrobienia ({plannerSections.overdue.length})
@@ -1752,7 +1828,6 @@ export default function App() {
               </div>
             </section>
 
-            {/* NADCHODZĄCE PREMIERY */}
             <section className="space-y-3">
               <h2 className="text-base font-bold text-violet-300 flex items-center gap-2">
                 <CalendarClock className="w-4 h-4" /> Nadchodzące premiery ({plannerSections.upcoming.length})
