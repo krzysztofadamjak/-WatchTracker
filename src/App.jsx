@@ -65,17 +65,14 @@ import {
 } from 'recharts';
 
 // --- KONFIGURACJA FIREBASE ---
-const firebaseConfig =
-  typeof __firebase_config !== 'undefined'
-    ? JSON.parse(__firebase_config)
-    : {
-        apiKey: '',
-        authDomain: '',
-        projectId: '',
-        storageBucket: '',
-        messagingSenderId: '',
-        appId: ''
-      };
+const firebaseConfig = {
+  apiKey: "AIzaSyBO4mwTaBsIA_aGuYJ3udD2fzcTq9ngLRM",
+  authDomain: "watchtracker-4c8bc.firebaseapp.com",
+  projectId: "watchtracker-4c8bc",
+  storageBucket: "watchtracker-4c8bc.firebasestorage.app",
+  messagingSenderId: "8300288794",
+  appId: "1:8300288794:web:1f6c29a17c2404e2c6eaa3"
+};
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
