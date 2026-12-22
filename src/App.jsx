@@ -224,7 +224,7 @@ function formatHours(minutes) {
 
 // --- GEMINI API Z EXPONENTIAL BACKOFF ---
 async function callGeminiAPI(payload, retries = 3) {
-  const apiKey = '';
+  const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
   const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
 
   for (let i = 0; i < retries; i++) {
