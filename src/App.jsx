@@ -48,7 +48,6 @@ import {
   Dices,
   Users,
   ThumbsUp,
-  Youtube,
   Clapperboard
 } from 'lucide-react';
 import {
