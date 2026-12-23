@@ -48,7 +48,13 @@ import {
   Dices,
   Users,
   ThumbsUp,
-  Clapperboard
+  Clapperboard,
+  RefreshCw,
+  Heart,
+  Download,
+  ExternalLink,
+  RotateCcw,
+  Flame
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -292,6 +298,63 @@ function formatHours(minutes) {
   return hrs < 10 ? hrs.toFixed(1) : Math.round(hrs).toString();
 }
 
+// --- KALENDARZ: GOOGLE CALENDAR + PLIK .ICS ---
+function getCalendarDates(isoDate) {
+  const safe = /^\d{4}-\d{2}-\d{2}$/.test(isoDate || '') ? isoDate : TODAY_ISO;
+  const [y, m, d] = safe.split('-').map(Number);
+  const start = `${y}${String(m).padStart(2, '0')}${String(d).padStart(2, '0')}`;
+  const nextDay = new Date(Date.UTC(y, m - 1, d + 1));
+  const end = `${nextDay.getUTCFullYear()}${String(nextDay.getUTCMonth() + 1).padStart(2, '0')}${String(
+    nextDay.getUTCDate()
+  ).padStart(2, '0')}`;
+  return { start, end };
+}
+
+function buildGoogleCalendarUrl(item) {
+  const { start, end } = getCalendarDates(item.releaseDate);
+  const title = `Premiera: ${item.title}`;
+  const details = `Platforma: ${item.platform || 'Inna'}${item.note ? `\n${item.note}` : ''}\nDodano z WatchTracker`;
+  const params = new URLSearchParams({
+    action: 'TEMPLATE',
+    text: title,
+    dates: `${start}/${end}`,
+    details
+  });
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+}
+
+function downloadICS(item) {
+  const { start, end } = getCalendarDates(item.releaseDate);
+  const escapeICS = (str = '') =>
+    String(str).replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
+
+  const icsContent = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//WatchTracker//Premiery//PL',
+    'BEGIN:VEVENT',
+    `UID:wt-${Date.now()}-${Math.random().toString(36).slice(2)}@watchtracker`,
+    `DTSTAMP:${new Date().toISOString().replace(/[-:]/g, '').split('.')[0]}Z`,
+    `DTSTART;VALUE=DATE:${start}`,
+    `DTEND;VALUE=DATE:${end}`,
+    `SUMMARY:${escapeICS(`Premiera: ${item.title}`)}`,
+    `DESCRIPTION:${escapeICS(`Platforma: ${item.platform || 'Inna'}${item.note ? ` — ${item.note}` : ''}`)}`,
+    'END:VEVENT',
+    'END:VCALENDAR'
+  ].join('\r\n');
+
+  const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const slug = (item.title || 'premiera').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  a.href = url;
+  a.download = `${slug || 'premiera'}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 // --- TMDB API (PLAKATY, ZWIASTUNY, ODCINKI, REKOMENDACJE, NOWE SEZONY) ---
 async function searchTMDB(query) {
   const apiKey = import.meta.env.VITE_TMDB_API_KEY;
@@ -365,7 +428,7 @@ async function getTMDBDetails(tmdbId, mediaType) {
     return { ...base, type: 'Film', duration: d.runtime || 120 };
   }
 
-  const validSeasons = (d.seasons || []).filter((s) => s.season_number > 0).slice(0, 10);
+  const validSeasons = (d.seasons || []).filter((s) => s.season_number > 0).slice(0, 15);
   const episodes = [];
   for (const season of validSeasons) {
     try {
@@ -438,6 +501,7 @@ async function checkNewSeasonWithTMDB(series) {
   }
 
   return {
+    tmdbId,
     hasUpdate,
     headline: statusMap[d.status] || `Status: ${d.status || 'Nieznany'}`,
     details,
@@ -445,6 +509,117 @@ async function checkNewSeasonWithTMDB(series) {
     suggestedPlannerTitle: nextEp
       ? `${series.title} — S${nextEp.season_number}E${nextEp.episode_number}`
       : `${series.title} — nowy sezon`
+  };
+}
+
+// --- GEMINI AI: POJEDYNCZE ZAPYTANIE NA ŻĄDANIE (BEZ PĘTLI) ---
+let cachedSingleGeminiModel = null;
+
+async function pickSingleGeminiModel(apiKey) {
+  if (cachedSingleGeminiModel) return cachedSingleGeminiModel;
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+    if (res.ok) {
+      const data = await res.json();
+      const valid = (data.models || [])
+        .filter(
+          (m) =>
+            m.supportedGenerationMethods?.includes('generateContent') &&
+            m.name.includes('gemini') &&
+            m.name.includes('flash') &&
+            !m.name.includes('embedding') &&
+            !m.name.includes('tts') &&
+            !m.name.includes('image') &&
+            !m.name.includes('vision')
+        )
+        .map((m) => m.name.replace('models/', ''));
+
+      valid.sort((a, b) => {
+        const score = (name) => {
+          let s = 0;
+          if (name.includes('2.5')) s += 40;
+          else if (name.includes('2.0')) s += 30;
+          else if (name.includes('3.')) s += 25;
+          else if (name.includes('1.5')) s += 20;
+          if (name.includes('lite')) s -= 5;
+          return s;
+        };
+        return score(b) - score(a);
+      });
+
+      if (valid.length > 0) {
+        cachedSingleGeminiModel = valid[0];
+        return cachedSingleGeminiModel;
+      }
+    }
+  } catch (e) {
+    console.warn('Używam domyślnego modelu Gemini:', e);
+  }
+  cachedSingleGeminiModel = 'gemini-2.5-flash';
+  return cachedSingleGeminiModel;
+}
+
+async function checkSeasonNewsWithAI(title) {
+  const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('Brak klucza VITE_GEMINI_API_KEY w ustawieniach Vercel.');
+  }
+
+  const model = await pickSingleGeminiModel(apiKey);
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+  const prompt = `Sprawdź aktualne informacje i newsy w sieci o kontynuacji lub nowym sezonie serialu "${title}" (dzisiejsza data: ${TODAY_ISO}).
+Zwróć WYŁĄCZNIE poprawny obiekt JSON bez żadnego dodatkowego tekstu ani znaczników markdown:
+{
+  "hasUpdate": true lub false,
+  "headline": "Krótki nagłówek po polsku (np. Potwierdzony sezon 3 — zdjęcia w 2027 / Serial zakończony)",
+  "details": "2-3 konkretne zdania z aktualnymi informacjami o produkcji, wywiadach lub planowanym oknie premiery po polsku",
+  "releaseDate": "YYYY-MM-DD jeśli znana dokładna lub przybliżona przyszła data, w przeciwnym razie pusty string",
+  "suggestedPlannerTitle": "${title} — premiera nowego sezonu"
+}`;
+
+  // Wysyłamy jedno konkretne zapytanie z Google Search (w razie błędu 400 jednorazowy fallback bez narzędzia)
+  let res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      tools: [{ google_search: {} }]
+    })
+  });
+
+  if (res.status === 400) {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }]
+      })
+    });
+  }
+
+  if (res.status === 429) {
+    throw new Error('Wyczerpany darmowy limit zapytań Gemini API (429). Spróbuj ponownie za chwilę.');
+  }
+  if (!res.ok) {
+    throw new Error(`Błąd Gemini API (${res.status}) dla modelu ${model}.`);
+  }
+
+  const data = await res.json();
+  const rawText =
+    data?.candidates?.[0]?.content?.parts
+      ?.map((p) => p.text || '')
+      .join('')
+      .trim() || '';
+
+  const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) throw new Error('Nie udało się odczytać odpowiedzi JSON z Gemini AI.');
+  const parsed = JSON.parse(jsonMatch[0]);
+
+  return {
+    ...parsed,
+    checkedAt: TODAY_ISO,
+    model
   };
 }
 
@@ -474,7 +649,6 @@ async function getTMDBRecommendations({
   const hasPlatform = recPlatform && recPlatform !== 'Wszystkie' && PLATFORM_TO_TMDB_PROVIDER[recPlatform];
   const hasEra = recEra && recEra !== 'Wszystkie';
 
-  // Tryb Discover: aktywny gdy wybrano gatunek, kraj, platformę lub okres
   if (hasCategory || hasCountry || hasPlatform || hasEra) {
     const types = recType === 'Serial' ? ['tv'] : recType === 'Film' ? ['movie'] : ['movie', 'tv'];
     const collected = [];
@@ -528,7 +702,6 @@ async function getTMDBRecommendations({
     return collected.sort(() => Math.random() - 0.5).slice(0, 6);
   }
 
-  // Tryb domyślny: rekomendacje na podstawie Twoich ulubionych z biblioteki
   const libraryPool = [
     ...seriesList.map((s) => ({ ...s, mediaType: 'tv' })),
     ...moviesList.map((m) => ({ ...m, mediaType: 'movie' }))
@@ -576,7 +749,6 @@ async function getTMDBRecommendations({
     });
   }
 
-  // Jeśli biblioteka jest pusta -> pobierz najpopularniejsze z tygodnia (Trending)
   if (collectedMap.size === 0) {
     const mediaPath = recType === 'Serial' ? 'tv' : recType === 'Film' ? 'movie' : 'all';
     const res = await fetch(`${TMDB_BASE}/trending/${mediaPath}/week?api_key=${apiKey}&language=pl-PL&page=${page}`);
@@ -624,6 +796,7 @@ export default function App() {
   const [roomInput, setRoomInput] = useState('');
 
   const [activeTab, setActiveTab] = useState('dashboard');
+  const [tonightSubTab, setTonightSubTab] = useState('recs'); // 'recs' | 'tinder' | 'random'
   const [seriesList, setSeriesList] = useState([]);
   const [moviesList, setMoviesList] = useState([]);
   const [plannerList, setPlannerList] = useState([]);
@@ -648,11 +821,16 @@ export default function App() {
   const [tmdbAddingId, setTmdbAddingId] = useState(null);
   const [tmdbError, setTmdbError] = useState('');
 
-  // Sprawdzanie nowego sezonu
+  // Synchronizacja odcinków z TMDB
+  const [syncLoadingId, setSyncLoadingId] = useState(null);
+
+  // Sprawdzanie nowego sezonu (Hybryda: TMDB + AI na żądanie z cache)
   const [seasonCheckLoadingId, setSeasonCheckLoadingId] = useState(null);
   const [seasonCheckResult, setSeasonCheckResult] = useState(null);
+  const [aiNewsLoading, setAiNewsLoading] = useState(false);
+  const [aiNewsError, setAiNewsError] = useState('');
 
-  // Wieczór: Rekomendacje TMDB + losowanie
+  // Wieczór: Rekomendacje TMDB + losowanie + Tinder Match
   const [recType, setRecType] = useState('Wszystkie');
   const [recCategory, setRecCategory] = useState('Wszystkie');
   const [recCountry, setRecCountry] = useState('Wszystkie');
@@ -665,6 +843,8 @@ export default function App() {
   const [recError, setRecError] = useState('');
   const [randomPlatform, setRandomPlatform] = useState('Wszystkie');
   const [randomPick, setRandomPick] = useState(null);
+  const [tinderMatchModal, setTinderMatchModal] = useState(null);
+  const [tinderSwiping, setTinderSwiping] = useState(false);
 
   // Formularz ręczny serialu
   const [newSeries, setNewSeries] = useState({
@@ -934,6 +1114,60 @@ export default function App() {
     }
   };
 
+  // --- SYNCHRONIZACJA ODCINKÓW Z TMDB (Z ZACHOWANIEM OBEJRZANYCH) ---
+  const handleSyncSeriesEpisodes = async (series) => {
+    if (!user) return;
+    setSyncLoadingId(series.id);
+    try {
+      let tmdbId = series.tmdbId;
+      if (!tmdbId) {
+        const cleanTitle = series.title.replace(/\s+s\d+$/i, '').trim();
+        const found = await searchTMDB(cleanTitle);
+        const match = found.find((r) => r.mediaType === 'tv');
+        if (!match) throw new Error('Nie znaleziono tego serialu w TMDB.');
+        tmdbId = match.tmdbId;
+      }
+
+      const details = await getTMDBDetails(tmdbId, 'tv');
+      const existingEps = Array.isArray(series.episodes) ? series.episodes : [];
+      const watchedByKey = new Set();
+      const watchedById = new Set();
+
+      existingEps.forEach((ep) => {
+        if (ep.watched) {
+          watchedByKey.add(`${ep.season}_${ep.number}`);
+          if (ep.id) watchedById.add(ep.id);
+        }
+      });
+
+      const mergedEpisodes = details.episodes.map((ep) => ({
+        ...ep,
+        watched: watchedById.has(ep.id) || watchedByKey.has(`${ep.season}_${ep.number}`)
+      }));
+
+      const addedCount = Math.max(0, mergedEpisodes.length - existingEps.length);
+
+      await updateDoc(getDocRef('series', series.id), {
+        tmdbId,
+        episodes: mergedEpisodes,
+        posterUrl: series.posterUrl || details.posterUrl || '',
+        trailerUrl: series.trailerUrl || details.trailerUrl || '',
+        lastSyncedAt: TODAY_ISO
+      });
+
+      showToast(
+        addedCount > 0
+          ? `Zsynchronizowano! Dodano ${addedCount} nowych odc. (łącznie ${mergedEpisodes.length}).`
+          : `Odcinki i daty premier są aktualne (${mergedEpisodes.length} odc.).`
+      );
+    } catch (err) {
+      console.error('Błąd synchronizacji odcinków:', err);
+      showToast(err.message || 'Nie udało się odświeżyć odcinków z TMDB.', 'error');
+    } finally {
+      setSyncLoadingId(null);
+    }
+  };
+
   // --- OPERACJE NA SERIALACH ---
   const addManualSeries = async (e) => {
     e.preventDefault();
@@ -1086,12 +1320,17 @@ export default function App() {
     showToast('Usunięto wpis z planera.');
   };
 
-  // --- TMDB: NOWY SEZON I REKOMENDACJE ---
+  // --- HYBRYDOWE SPRAWDZANIE SEZONU (TMDB -> AI NA ŻĄDANIE Z CACHE W FIRESTORE) ---
   const handleCheckNewSeason = async (series) => {
     setSeasonCheckLoadingId(series.id);
+    setAiNewsError('');
     try {
       const res = await checkNewSeasonWithTMDB(series);
-      setSeasonCheckResult({ series, ...res });
+      setSeasonCheckResult({
+        series,
+        ...res,
+        aiNews: series.aiSeasonNews || null
+      });
     } catch (err) {
       console.error('Błąd sprawdzania sezonu:', err);
       showToast(err.message || 'Nie udało się sprawdzić statusu serialu w TMDB.', 'error');
@@ -1100,6 +1339,26 @@ export default function App() {
     }
   };
 
+  const handleCheckSeasonAI = async () => {
+    if (!seasonCheckResult?.series || !user) return;
+    setAiNewsLoading(true);
+    setAiNewsError('');
+    try {
+      const aiNews = await checkSeasonNewsWithAI(seasonCheckResult.series.title);
+      await updateDoc(getDocRef('series', seasonCheckResult.series.id), {
+        aiSeasonNews: aiNews
+      });
+      setSeasonCheckResult((prev) => (prev ? { ...prev, aiNews } : prev));
+      showToast('Pobrano i zapisano newsy z sieci (AI)!');
+    } catch (err) {
+      console.error('Błąd sprawdzania newsów AI:', err);
+      setAiNewsError(err.message || 'Nie udało się pobrać newsów z Gemini AI.');
+    } finally {
+      setAiNewsLoading(false);
+    }
+  };
+
+  // --- REKOMENDACJE TMDB ---
   const fetchRecs = async (overrides = {}) => {
     setRecLoading(true);
     setRecError('');
@@ -1171,6 +1430,94 @@ export default function App() {
       return;
     }
     setRandomPick(candidates[Math.floor(Math.random() * candidates.length)]);
+  };
+
+  // --- FILMOWY TINDER (MATCH NA WIECZÓR W POKOJU RAZEM) ---
+  const tinderData = useMemo(() => {
+    if (!user) return { deck: [], matches: [] };
+    const unwatchedAll = [
+      ...moviesList
+        .filter((m) => !m.watched)
+        .map((m) => ({
+          ...m,
+          colName: 'movies',
+          mediaLabel: 'Film',
+          info: `${m.releaseYear || ''} • ${m.duration || 120} min`
+        })),
+      ...seriesList
+        .filter((s) => getSeriesStats(s).status !== 'Ukończony')
+        .map((s) => ({
+          ...s,
+          colName: 'series',
+          mediaLabel: 'Serial',
+          info: `${s.episodeDuration || 45} min/odc.`
+        }))
+    ];
+
+    const matches = unwatchedAll.filter((item) => {
+      const likes = Array.isArray(item.tinderLikes) ? item.tinderLikes : [];
+      return likes.length >= 2;
+    });
+
+    const deck = unwatchedAll.filter((item) => {
+      const likes = Array.isArray(item.tinderLikes) ? item.tinderLikes : [];
+      const passes = Array.isArray(item.tinderPasses) ? item.tinderPasses : [];
+      return !likes.includes(user.uid) && !passes.includes(user.uid);
+    });
+
+    return { deck, matches };
+  }, [moviesList, seriesList, user]);
+
+  const handleTinderSwipe = async (item, liked) => {
+    if (!user || !item || tinderSwiping) return;
+    setTinderSwiping(true);
+    try {
+      const currentLikes = Array.isArray(item.tinderLikes) ? item.tinderLikes : [];
+      const currentPasses = Array.isArray(item.tinderPasses) ? item.tinderPasses : [];
+
+      if (liked) {
+        const updatedLikes = currentLikes.includes(user.uid) ? currentLikes : [...currentLikes, user.uid];
+        const updatedPasses = currentPasses.filter((id) => id !== user.uid);
+        await updateDoc(getDocRef(item.colName, item.id), {
+          tinderLikes: updatedLikes,
+          tinderPasses: updatedPasses
+        });
+        if (updatedLikes.length >= 2) {
+          setTinderMatchModal(item);
+        }
+      } else {
+        const updatedPasses = currentPasses.includes(user.uid) ? currentPasses : [...currentPasses, user.uid];
+        const updatedLikes = currentLikes.filter((id) => id !== user.uid);
+        await updateDoc(getDocRef(item.colName, item.id), {
+          tinderLikes: updatedLikes,
+          tinderPasses: updatedPasses
+        });
+      }
+    } catch {
+      showToast('Błąd zapisu głosu w Tinderze.', 'error');
+    } finally {
+      setTinderSwiping(false);
+    }
+  };
+
+  const handleResetTinder = async () => {
+    if (!user) return;
+    try {
+      const toReset = [
+        ...moviesList.map((m) => ({ colName: 'movies', id: m.id, likes: m.tinderLikes, passes: m.tinderPasses })),
+        ...seriesList.map((s) => ({ colName: 'series', id: s.id, likes: s.tinderLikes, passes: s.tinderPasses }))
+      ].filter((x) => (x.likes && x.likes.length > 0) || (x.passes && x.passes.length > 0));
+
+      for (const item of toReset) {
+        await updateDoc(getDocRef(item.colName, item.id), {
+          tinderLikes: [],
+          tinderPasses: []
+        });
+      }
+      showToast('Zresetowano karty Filmowego Tindera!');
+    } catch {
+      showToast('Nie udało się zresetować kart.', 'error');
+    }
   };
 
   // --- STATYSTYKI I DANE DO WYKRESÓW ---
@@ -1407,6 +1754,8 @@ export default function App() {
       </div>
     );
   }
+
+  const activeTinderCard = tinderData.deck[0] || null;
 
   // --- GŁÓWNY INTERFEJS APLIKACJI ---
   return (
@@ -1658,7 +2007,7 @@ export default function App() {
                       <th className="px-4 py-3 w-48">Postęp %</th>
                       <th className="px-4 py-3">Status</th>
                       <th className="px-4 py-3">Ocena</th>
-                      <th className="px-4 py-3 text-right">Status TMDB</th>
+                      <th className="px-4 py-3 text-right">Status TMDB / AI</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800">
@@ -1888,6 +2237,14 @@ export default function App() {
                             <Play className="w-4 h-4" />
                           </a>
                         )}
+                        <button
+                          onClick={() => handleSyncSeriesEpisodes(s)}
+                          disabled={syncLoadingId === s.id}
+                          title="Odśwież odcinki i daty premier z TMDB (zachowuje obejrzane)"
+                          className="p-1.5 bg-emerald-600/15 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 rounded-lg transition disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-4 h-4 ${syncLoadingId === s.id ? 'animate-spin' : ''}`} />
+                        </button>
                         <select
                           value={s.rating || 0}
                           onChange={(e) => updateSeriesField(s.id, 'rating', Number(e.target.value))}
@@ -1929,12 +2286,22 @@ export default function App() {
                               </button>
                             ))}
                           </div>
-                          <button
-                            onClick={() => addEpisodeToSeries(s)}
-                            className="text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1 rounded-lg transition flex items-center gap-1"
-                          >
-                            <Plus className="w-3.5 h-3.5" /> Dodaj odcinek
-                          </button>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              onClick={() => handleSyncSeriesEpisodes(s)}
+                              disabled={syncLoadingId === s.id}
+                              className="text-xs bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 px-3 py-1 rounded-lg transition flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${syncLoadingId === s.id ? 'animate-spin' : ''}`} />
+                              Odśwież odcinki (TMDB)
+                            </button>
+                            <button
+                              onClick={() => addEpisodeToSeries(s)}
+                              className="text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1 rounded-lg transition flex items-center gap-1"
+                            >
+                              <Plus className="w-3.5 h-3.5" /> Dodaj odcinek
+                            </button>
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-96 overflow-y-auto pr-1">
@@ -2066,142 +2433,346 @@ export default function App() {
           </div>
         )}
 
-        {/* --- ZAKŁADKA: WIECZÓR (REKOMENDACJE TMDB + LOSOWANIE) --- */}
+        {/* --- ZAKŁADKA: WIECZÓR (REKOMENDACJE TMDB + FILMOWY TINDER + LOSOWANIE) --- */}
         {activeTab === 'tonight' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-emerald-400" />
-                <h2 className="text-lg font-bold">Co dziś obejrzeć? (TMDB)</h2>
-              </div>
-              <p className="text-xs text-slate-400">
-                Wybierz szybki preset albo ustaw własne filtry (platforma w Polsce, kraj, gatunek, okres) — bez limitów AI.
-              </p>
+          <div className="space-y-5">
+            {/* PRZEŁĄCZNIK PODZAKŁADEK */}
+            <div className="flex flex-wrap gap-2 bg-slate-900 p-1.5 rounded-2xl border border-slate-800 w-fit">
+              <button
+                onClick={() => setTonightSubTab('recs')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition ${
+                  tonightSubTab === 'recs' ? 'bg-emerald-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Sparkles className="w-4 h-4" /> Polecane (TMDB)
+              </button>
+              <button
+                onClick={() => setTonightSubTab('tinder')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition ${
+                  tonightSubTab === 'tinder' ? 'bg-gradient-to-r from-pink-600 to-violet-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Flame className="w-4 h-4" /> Filmowy Tinder
+                {roomCode && tinderData.matches.length > 0 && (
+                  <span className="bg-white/20 text-white text-[11px] px-1.5 py-0.5 rounded-full">
+                    {tinderData.matches.length}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => setTonightSubTab('random')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition ${
+                  tonightSubTab === 'random' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Dices className="w-4 h-4" /> Losowanie
+              </button>
+            </div>
 
-              {/* SZYBKIE PRESETY */}
-              <div className="flex flex-wrap gap-1.5">
-                {QUICK_PRESETS.map((p) => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    onClick={() => applyPreset(p)}
-                    className="text-xs bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/50 text-slate-300 px-2.5 py-1.5 rounded-lg transition"
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-
-              <form onSubmit={handleGetRecommendations} className="space-y-3">
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="text-[11px] text-slate-400 mb-1 block">Typ</label>
-                    <select value={recType} onChange={(e) => setRecType(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
-                      <option value="Wszystkie">Filmy i seriale</option>
-                      <option value="Film">Tylko filmy</option>
-                      <option value="Serial">Tylko seriale</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-slate-400 mb-1 block">Gatunek</label>
-                    <select value={recCategory} onChange={(e) => setRecCategory(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
-                      <option value="Wszystkie">Wg moich ocen / dowolny</option>
-                      {Object.keys(CATEGORY_TO_TMDB_GENRE).map((c) => <option key={c} value={c}>{c}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-slate-400 mb-1 block">Kraj</label>
-                    <select value={recCountry} onChange={(e) => setRecCountry(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
-                      {COUNTRIES.map((c) => <option key={c.code} value={c.code}>{c.label}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-slate-400 mb-1 block">Platforma (PL)</label>
-                    <select value={recPlatform} onChange={(e) => setRecPlatform(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
-                      <option value="Wszystkie">Dowolna</option>
-                      {Object.keys(PLATFORM_TO_TMDB_PROVIDER).map((p) => <option key={p} value={p}>{p}</option>)}
-                    </select>
-                  </div>
-                  <div className="col-span-2">
-                    <label className="text-[11px] text-slate-400 mb-1 block">Okres / Jakość</label>
-                    <select value={recEra} onChange={(e) => setRecEra(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
-                      <option value="Wszystkie">Dowolne lata</option>
-                      <option value="new">Nowości (2025–2026)</option>
-                      <option value="recent">Ostatnie 5 lat (2021+)</option>
-                      <option value="classic">Klasyki (do 2014)</option>
-                      <option value="top">Tylko perełki (ocena 8.0+)</option>
-                    </select>
-                  </div>
+            {/* PODZAKŁADKA 1: POLECANE TMDB */}
+            {tonightSubTab === 'recs' && (
+              <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-5 h-5 text-emerald-400" />
+                  <h2 className="text-lg font-bold">Co dziś obejrzeć? (TMDB)</h2>
                 </div>
+                <p className="text-xs text-slate-400">
+                  Wybierz szybki preset albo ustaw własne filtry (platforma w Polsce, kraj, gatunek, okres) — bez limitów AI.
+                </p>
 
-                <div className="flex gap-2">
-                  <button
-                    type="submit"
-                    disabled={recLoading}
-                    className="flex-1 bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white font-semibold py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50 transition"
-                  >
-                    {recLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                    Pokaż polecane
-                  </button>
-                  {recResults.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {QUICK_PRESETS.map((p) => (
                     <button
+                      key={p.label}
                       type="button"
-                      disabled={recLoading}
-                      onClick={() => fetchRecs({ page: recPage >= 5 ? 1 : recPage + 1 })}
-                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium px-3.5 py-2.5 rounded-xl text-xs transition"
+                      onClick={() => applyPreset(p)}
+                      className="text-xs bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/50 text-slate-300 px-2.5 py-1.5 rounded-lg transition"
                     >
-                      Inne →
+                      {p.label}
                     </button>
-                  )}
+                  ))}
                 </div>
-              </form>
 
-              {recError && <p className="text-xs text-rose-400">{recError}</p>}
-
-              <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
-                {recResults.map((rec) => (
-                  <div key={`${rec.mediaType}_${rec.tmdbId}`} className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex gap-3 items-center">
-                    {rec.posterUrl ? (
-                      <img src={rec.posterUrl} alt={rec.title} className="w-14 h-20 object-cover rounded-lg shrink-0" />
-                    ) : (
-                      <div className="w-14 h-20 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
-                        <Film className="w-5 h-5 text-slate-500" />
-                      </div>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-800 text-emerald-400">{rec.type}</span>
-                        <span className="text-xs text-slate-400">{rec.releaseYear}</span>
-                        {rec.voteAverage > 0 && <span className="text-xs text-amber-400">★ {rec.voteAverage}</span>}
-                      </div>
-                      <h3 className="font-bold text-sm truncate mt-0.5">{rec.title}</h3>
-                      <p className="text-[11px] text-blue-300 truncate">{rec.reason}</p>
-                      <p className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">{rec.overview}</p>
+                <form onSubmit={handleGetRecommendations} className="space-y-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">Typ</label>
+                      <select value={recType} onChange={(e) => setRecType(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
+                        <option value="Wszystkie">Filmy i seriale</option>
+                        <option value="Film">Tylko filmy</option>
+                        <option value="Serial">Tylko seriale</option>
+                      </select>
                     </div>
-                    <div className="flex flex-col gap-1.5 shrink-0">
-                      <button
-                        onClick={() => handleAddFromTMDB(rec)}
-                        disabled={tmdbAddingId === rec.tmdbId}
-                        className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1 transition"
-                      >
-                        {tmdbAddingId === rec.tmdbId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-                        Dodaj
-                      </button>
-                      <button
-                        onClick={() => dismissRec(rec.tmdbId)}
-                        title="Nie interesuje mnie"
-                        className="bg-slate-900 hover:bg-rose-950 text-slate-400 hover:text-rose-300 border border-slate-800 text-[11px] px-2 py-1 rounded-lg transition"
-                      >
-                        Odrzuć
-                      </button>
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">Gatunek</label>
+                      <select value={recCategory} onChange={(e) => setRecCategory(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
+                        <option value="Wszystkie">Wg moich ocen / dowolny</option>
+                        {Object.keys(CATEGORY_TO_TMDB_GENRE).map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">Kraj</label>
+                      <select value={recCountry} onChange={(e) => setRecCountry(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
+                        {COUNTRIES.map((c) => <option key={c.code} value={c.code}>{c.label}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-400 mb-1 block">Platforma (PL)</label>
+                      <select value={recPlatform} onChange={(e) => setRecPlatform(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
+                        <option value="Wszystkie">Dowolna</option>
+                        {Object.keys(PLATFORM_TO_TMDB_PROVIDER).map((p) => <option key={p} value={p}>{p}</option>)}
+                      </select>
+                    </div>
+                    <div className="col-span-2 sm:col-span-1">
+                      <label className="text-[11px] text-slate-400 mb-1 block">Okres / Jakość</label>
+                      <select value={recEra} onChange={(e) => setRecEra(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
+                        <option value="Wszystkie">Dowolne lata</option>
+                        <option value="new">Nowości (2025–2026)</option>
+                        <option value="recent">Ostatnie 5 lat (2021+)</option>
+                        <option value="classic">Klasyki (do 2014)</option>
+                        <option value="top">Tylko perełki (ocena 8.0+)</option>
+                      </select>
                     </div>
                   </div>
-                ))}
-              </div>
-            </section>
 
-            <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 flex flex-col justify-between">
-              <div className="space-y-4">
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      disabled={recLoading}
+                      className="flex-1 bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white font-semibold py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50 transition"
+                    >
+                      {recLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                      Pokaż polecane
+                    </button>
+                    {recResults.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={recLoading}
+                        onClick={() => fetchRecs({ page: recPage >= 5 ? 1 : recPage + 1 })}
+                        className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium px-4 py-2.5 rounded-xl text-xs transition"
+                      >
+                        Inne →
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                {recError && <p className="text-xs text-rose-400">{recError}</p>}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {recResults.map((rec) => (
+                    <div key={`${rec.mediaType}_${rec.tmdbId}`} className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex gap-3 items-center">
+                      {rec.posterUrl ? (
+                        <img src={rec.posterUrl} alt={rec.title} className="w-14 h-20 object-cover rounded-lg shrink-0" />
+                      ) : (
+                        <div className="w-14 h-20 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
+                          <Film className="w-5 h-5 text-slate-500" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-800 text-emerald-400">{rec.type}</span>
+                          <span className="text-xs text-slate-400">{rec.releaseYear}</span>
+                          {rec.voteAverage > 0 && <span className="text-xs text-amber-400">★ {rec.voteAverage}</span>}
+                        </div>
+                        <h3 className="font-bold text-sm truncate mt-0.5">{rec.title}</h3>
+                        <p className="text-[11px] text-blue-300 truncate">{rec.reason}</p>
+                        <p className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">{rec.overview}</p>
+                      </div>
+                      <div className="flex flex-col gap-1.5 shrink-0">
+                        <button
+                          onClick={() => handleAddFromTMDB(rec)}
+                          disabled={tmdbAddingId === rec.tmdbId}
+                          className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1 transition"
+                        >
+                          {tmdbAddingId === rec.tmdbId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                          Dodaj
+                        </button>
+                        <button
+                          onClick={() => dismissRec(rec.tmdbId)}
+                          title="Nie interesuje mnie"
+                          className="bg-slate-900 hover:bg-rose-950 text-slate-400 hover:text-rose-300 border border-slate-800 text-[11px] px-2 py-1 rounded-lg transition"
+                        >
+                          Odrzuć
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* PODZAKŁADKA 2: FILMOWY TINDER (TRYB WSPÓLNY RAZEM) */}
+            {tonightSubTab === 'tinder' && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Flame className="w-5 h-5 text-pink-500" />
+                      <h2 className="text-lg font-bold">Filmowy Tinder (Match na wieczór)</h2>
+                    </div>
+                    {roomCode && (
+                      <button
+                        onClick={handleResetTinder}
+                        title="Zacznij głosowanie od nowa"
+                        className="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-2.5 py-1.5 rounded-lg flex items-center gap-1 transition"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" /> Reset
+                      </button>
+                    )}
+                  </div>
+
+                  {!roomCode ? (
+                    <div className="bg-slate-950 border border-violet-500/30 rounded-2xl p-6 text-center space-y-3">
+                      <Users className="w-10 h-10 text-violet-400 mx-auto" />
+                      <h3 className="font-bold text-base">Dołącz do wspólnego pokoju „Razem”</h3>
+                      <p className="text-xs text-slate-400 max-w-sm mx-auto">
+                        Filmowy Tinder działa w trybie wspólnym dla dwóch osób. Wpiszcie ten sam kod pokoju na dwóch telefonach, przesuwajcie karty i czekajcie na wspólny Match!
+                      </p>
+                      <button
+                        onClick={() => setShowRoomModal(true)}
+                        className="bg-violet-600 hover:bg-violet-500 text-white font-semibold px-5 py-2.5 rounded-xl text-sm transition"
+                      >
+                        Utwórz / dołącz do pokoju
+                      </button>
+                    </div>
+                  ) : activeTinderCard ? (
+                    <div className="space-y-4">
+                      <div className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+                        <div className="relative h-72 sm:h-80 bg-slate-900 flex items-center justify-center overflow-hidden">
+                          {activeTinderCard.posterUrl ? (
+                            <>
+                              <img
+                                src={activeTinderCard.posterUrl}
+                                alt=""
+                                className="absolute inset-0 w-full h-full object-cover blur-xl opacity-30 scale-110"
+                              />
+                              <img
+                                src={activeTinderCard.posterUrl}
+                                alt={activeTinderCard.title}
+                                className="relative h-full object-contain py-3 drop-shadow-2xl"
+                              />
+                            </>
+                          ) : (
+                            <Clapperboard className="w-16 h-16 text-slate-600" />
+                          )}
+                          <span className="absolute top-3 left-3 bg-slate-950/85 border border-slate-700 text-emerald-400 text-xs font-bold px-2.5 py-1 rounded-lg">
+                            {activeTinderCard.mediaLabel} • {activeTinderCard.platform}
+                          </span>
+                          <span className="absolute top-3 right-3 bg-slate-950/85 border border-slate-700 text-slate-300 text-xs px-2.5 py-1 rounded-lg">
+                            Pozostało: {tinderData.deck.length}
+                          </span>
+                        </div>
+
+                        <div className="p-5 space-y-2">
+                          <h3 className="text-xl font-bold">{activeTinderCard.title}</h3>
+                          <p className="text-xs text-slate-400">
+                            {activeTinderCard.category} • {activeTinderCard.info}
+                          </p>
+                          {activeTinderCard.notes && (
+                            <p className="text-xs text-slate-300 line-clamp-3">{activeTinderCard.notes}</p>
+                          )}
+                          {activeTinderCard.trailerUrl && (
+                            <a
+                              href={activeTinderCard.trailerUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs text-rose-400 hover:underline pt-1"
+                            >
+                              <Play className="w-3.5 h-3.5" /> Zobacz zwiastun przed decyzją
+                            </a>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-4">
+                        <button
+                          onClick={() => handleTinderSwipe(activeTinderCard, false)}
+                          disabled={tinderSwiping}
+                          className="bg-slate-950 hover:bg-rose-950/60 border border-rose-500/40 text-rose-400 font-bold py-3.5 rounded-2xl flex items-center justify-center gap-2 text-base transition disabled:opacity-50"
+                        >
+                          <X className="w-6 h-6" /> Nie dziś
+                        </button>
+                        <button
+                          onClick={() => handleTinderSwipe(activeTinderCard, true)}
+                          disabled={tinderSwiping}
+                          className="bg-gradient-to-r from-pink-600 to-emerald-500 hover:from-pink-500 hover:to-emerald-400 text-white font-bold py-3.5 rounded-2xl flex items-center justify-center gap-2 text-base shadow-lg transition disabled:opacity-50"
+                        >
+                          <Heart className="w-6 h-6 fill-white" /> Oglądamy!
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="bg-slate-950 border border-slate-800 rounded-2xl p-8 text-center space-y-3">
+                      <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
+                      <h3 className="font-bold text-base">Oceniliście już wszystkie tytuły w kolejce!</h3>
+                      <p className="text-xs text-slate-400">
+                        Sprawdź listę wspólnych Matchy obok albo zresetuj karty, aby zagłosować ponownie.
+                      </p>
+                      <button
+                        onClick={handleResetTinder}
+                        className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold px-4 py-2 rounded-xl inline-flex items-center gap-1.5"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" /> Zacznij od nowa
+                      </button>
+                    </div>
+                  )}
+                </section>
+
+                {/* LISTA MATCHY */}
+                <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-lg font-bold flex items-center gap-2">
+                      <Heart className="w-5 h-5 text-pink-500 fill-pink-500" /> Wasze Matche ({tinderData.matches.length})
+                    </h2>
+                    {roomCode && <span className="text-xs text-violet-400 font-medium">Pokój: {roomCode}</span>}
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    Tutaj pojawiają się tytuły, przy których obie osoby kliknęły „Oglądamy!”.
+                  </p>
+
+                  {tinderData.matches.length === 0 ? (
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-6 text-center text-xs text-slate-500">
+                      Jeszcze brak wspólnych Matchy. Przesuńcie kilka kart w lewo lub w prawo!
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {tinderData.matches.map((m) => (
+                        <div key={`${m.colName}_${m.id}`} className="bg-gradient-to-r from-pink-950/30 to-violet-950/30 border border-pink-500/40 rounded-xl p-3 flex items-center gap-3">
+                          {m.posterUrl ? (
+                            <img src={m.posterUrl} alt={m.title} className="w-12 h-16 object-cover rounded-lg shrink-0" />
+                          ) : (
+                            <div className="w-12 h-16 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
+                              <Film className="w-5 h-5 text-pink-400" />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <span className="text-[10px] uppercase font-bold text-pink-400">Mamy Match! • {m.mediaLabel}</span>
+                            <h3 className="font-bold text-sm truncate">{m.title}</h3>
+                            <p className="text-xs text-slate-400">{m.platform} • {m.info}</p>
+                          </div>
+                          {m.trailerUrl && (
+                            <a
+                              href={m.trailerUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="p-2 bg-rose-600/20 text-rose-400 hover:bg-rose-600 hover:text-white rounded-lg transition"
+                              title="Zwiastun YouTube"
+                            >
+                              <Play className="w-4 h-4" />
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* PODZAKŁADKA 3: LOSOWANIE WIECZORNE */}
+            {tonightSubTab === 'random' && (
+              <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 max-w-2xl">
                 <div className="flex items-center gap-2">
                   <Dices className="w-5 h-5 text-amber-400" />
                   <h2 className="text-lg font-bold">Losowanie wieczorne</h2>
@@ -2239,12 +2810,8 @@ export default function App() {
                     </div>
                   </div>
                 )}
-              </div>
-
-              <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs text-slate-400">
-                <strong className="text-violet-300">Wskazówka (Tryb wspólny):</strong> Kliknij przycisk <strong>Razem</strong> w górnym pasku, żeby utworzyć wspólny pokój z drugą osobą i głosować (👍) na filmy przed seansem.
-              </div>
-            </section>
+              </section>
+            )}
           </div>
         )}
 
@@ -2284,17 +2851,17 @@ export default function App() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {plannerSections.overdue.slice(0, 20).map((item) => (
                   <div key={item.id} className="bg-amber-950/20 border border-amber-500/30 rounded-xl p-4 flex items-center justify-between gap-3">
-                    <div>
-                      <p className="font-semibold text-sm">{item.title}</p>
+                    <div className="min-w-0">
+                      <p className="font-semibold text-sm truncate">{item.title}</p>
                       <p className="text-xs text-slate-400">{item.platform} • Premiera: {item.releaseDate}</p>
-                      {item.note && <p className="text-[11px] text-amber-300/80 mt-0.5">{item.note}</p>}
+                      {item.note && <p className="text-[11px] text-amber-300/80 mt-0.5 truncate">{item.note}</p>}
                     </div>
                     {item.isCustom ? (
-                      <button onClick={() => deletePlannerItem(item.id)} className="text-slate-500 hover:text-rose-400 p-1.5">
+                      <button onClick={() => deletePlannerItem(item.id)} className="text-slate-500 hover:text-rose-400 p-1.5 shrink-0">
                         <Trash2 className="w-4 h-4" />
                       </button>
                     ) : (
-                      <button onClick={() => toggleEpisodeWatched(item.series, item.episodeId)} className="bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">
+                      <button onClick={() => toggleEpisodeWatched(item.series, item.episodeId)} className="bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white text-xs font-medium px-3 py-1.5 rounded-lg transition shrink-0">
                         Obejrzane
                       </button>
                     )}
@@ -2309,17 +2876,35 @@ export default function App() {
               </h2>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {plannerSections.upcoming.slice(0, 20).map((item) => (
-                  <div key={item.id} className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center justify-between gap-3">
-                    <div>
-                      <p className="font-semibold text-sm">{item.title}</p>
+                  <div key={item.id} className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold text-sm truncate">{item.title}</p>
                       <p className="text-xs text-slate-400">{item.platform} • Premiera: <span className="text-violet-300">{item.releaseDate}</span></p>
-                      {item.note && <p className="text-[11px] text-slate-500 mt-0.5">{item.note}</p>}
+                      {item.note && <p className="text-[11px] text-slate-500 mt-0.5 truncate">{item.note}</p>}
                     </div>
-                    {item.isCustom && (
-                      <button onClick={() => deletePlannerItem(item.id)} className="text-slate-500 hover:text-rose-400 p-1.5">
-                        <Trash2 className="w-4 h-4" />
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <a
+                        href={buildGoogleCalendarUrl(item)}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="Dodaj do Kalendarza Google"
+                        className="text-[11px] bg-blue-600/15 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 px-2.5 py-1.5 rounded-lg flex items-center gap-1 transition"
+                      >
+                        <ExternalLink className="w-3 h-3" /> Google
+                      </a>
+                      <button
+                        onClick={() => downloadICS(item)}
+                        title="Pobierz plik .ics (Apple Calendar / iPhone / Outlook)"
+                        className="text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 px-2.5 py-1.5 rounded-lg flex items-center gap-1 transition"
+                      >
+                        <Download className="w-3 h-3" /> .ics
                       </button>
-                    )}
+                      {item.isCustom && (
+                        <button onClick={() => deletePlannerItem(item.id)} className="text-slate-500 hover:text-rose-400 p-1.5">
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2327,6 +2912,49 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* --- MODAL: MAMY MATCH! (TINDER) --- */}
+      {tinderMatchModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-gradient-to-b from-slate-900 to-slate-950 border border-pink-500/50 rounded-3xl p-6 text-center shadow-2xl space-y-4">
+            <div className="w-14 h-14 rounded-full bg-pink-500/20 border border-pink-500/50 flex items-center justify-center mx-auto">
+              <Heart className="w-8 h-8 text-pink-500 fill-pink-500 animate-pulse" />
+            </div>
+            <div>
+              <p className="text-xs uppercase font-bold tracking-widest text-pink-400">Mamy Match!</p>
+              <h2 className="text-2xl font-bold mt-1">{tinderMatchModal.title}</h2>
+              <p className="text-xs text-slate-400 mt-1">
+                {tinderMatchModal.mediaLabel} • {tinderMatchModal.platform}
+              </p>
+            </div>
+            {tinderMatchModal.posterUrl && (
+              <img
+                src={tinderMatchModal.posterUrl}
+                alt={tinderMatchModal.title}
+                className="w-36 h-52 object-cover rounded-2xl mx-auto shadow-2xl border border-slate-700"
+              />
+            )}
+            <div className="flex flex-col gap-2 pt-2">
+              {tinderMatchModal.trailerUrl && (
+                <a
+                  href={tinderMatchModal.trailerUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full bg-rose-600 hover:bg-rose-500 text-white font-semibold py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 transition"
+                >
+                  <Play className="w-4 h-4" /> Obejrzyj zwiastun
+                </a>
+              )}
+              <button
+                onClick={() => setTinderMatchModal(null)}
+                className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-xl text-sm transition"
+              >
+                Super, oglądamy!
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* --- MODAL: WYSZUKIWARKA TMDB --- */}
       {showTMDBModal && (
@@ -2411,7 +3039,7 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-slate-400">
-              Wpisz dowolny kod pokoju (np. <strong>RAZEM2026</strong>). Gdy druga osoba wpisze ten sam kod na swoim telefonie, będziecie widzieć wspólną bibliotekę i głosować (👍) na filmy.
+              Wpisz dowolny kod pokoju (np. <strong>RAZEM2026</strong>). Gdy druga osoba wpisze ten sam kod na swoim telefonie, będziecie widzieć wspólną bibliotekę, głosować (👍) i używać Filmowego Tindera.
             </p>
             <form onSubmit={joinRoom} className="flex gap-2">
               <input
@@ -2435,10 +3063,10 @@ export default function App() {
         </div>
       )}
 
-      {/* --- MODAL: WYNIK SPRAWDZANIA NOWEGO SEZONU --- */}
+      {/* --- MODAL: HYBRYDOWE SPRAWDZANIE NOWEGO SEZONU (TMDB + AI NA ŻĄDANIE Z CACHE) --- */}
       {seasonCheckResult && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h3 className="font-bold text-base flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-blue-400" /> {seasonCheckResult.series.title}
@@ -2447,24 +3075,81 @@ export default function App() {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {/* CZĘŚĆ 1: OFICJALNY STATUS TMDB */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
-              <p className="font-bold text-emerald-400 text-sm">{seasonCheckResult.headline}</p>
+              <span className="text-[10px] uppercase font-bold tracking-wider text-emerald-400">Oficjalny status (TMDB)</span>
+              <p className="font-bold text-slate-100 text-sm">{seasonCheckResult.headline}</p>
               <p className="text-xs text-slate-300">{seasonCheckResult.details}</p>
               {seasonCheckResult.releaseDate && (
                 <p className="text-xs text-amber-400 font-medium">Data w TMDB: {seasonCheckResult.releaseDate}</p>
               )}
             </div>
-            <div className="flex gap-2">
-              {seasonCheckResult.hasUpdate && (
+
+            {/* CZĘŚĆ 2: NEWSY Z SIECI (AI + CACHE W FIRESTORE) */}
+            <div className="bg-slate-950 border border-blue-800/50 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] uppercase font-bold tracking-wider text-blue-400 flex items-center gap-1">
+                  <Sparkles className="w-3 h-3" /> Newsy z sieci (AI)
+                </span>
+                {seasonCheckResult.aiNews?.checkedAt && (
+                  <span className="text-[11px] text-slate-500">
+                    Zapisano w bazie: {seasonCheckResult.aiNews.checkedAt}
+                  </span>
+                )}
+              </div>
+
+              {seasonCheckResult.aiNews ? (
+                <div className="space-y-1.5">
+                  <p className="font-bold text-blue-300 text-sm">{seasonCheckResult.aiNews.headline}</p>
+                  <p className="text-xs text-slate-300">{seasonCheckResult.aiNews.details}</p>
+                  {seasonCheckResult.aiNews.releaseDate && (
+                    <p className="text-xs text-amber-400 font-medium">
+                      Przewidywana data (AI): {seasonCheckResult.aiNews.releaseDate}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  Kliknij poniżej, aby jednorazowo sprawdzić zapowiedzi, wywiady i plotki o kolejnym sezonie. Wynik zapisze się w bazie danych.
+                </p>
+              )}
+
+              {aiNewsError && <p className="text-xs text-rose-400">{aiNewsError}</p>}
+
+              <button
+                onClick={handleCheckSeasonAI}
+                disabled={aiNewsLoading}
+                className="w-full bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40 font-semibold py-2 rounded-xl text-xs flex items-center justify-center gap-2 transition disabled:opacity-50"
+              >
+                {aiNewsLoading ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Szukam newsów (1 zapytanie AI)...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {seasonCheckResult.aiNews ? 'Odśwież newsy w sieci (AI)' : 'Sprawdź newsy w sieci (AI)'}
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {(seasonCheckResult.hasUpdate || seasonCheckResult.aiNews?.hasUpdate) && (
                 <button
                   onClick={() => {
+                    const useAI = !seasonCheckResult.releaseDate && seasonCheckResult.aiNews?.releaseDate;
                     addPlannerItem({
-                      title: seasonCheckResult.suggestedPlannerTitle || `${seasonCheckResult.series.title} — nowy sezon`,
+                      title:
+                        (useAI ? seasonCheckResult.aiNews.suggestedPlannerTitle : seasonCheckResult.suggestedPlannerTitle) ||
+                        `${seasonCheckResult.series.title} — nowy sezon`,
                       type: 'Serial',
                       platform: seasonCheckResult.series.platform,
-                      releaseDate: seasonCheckResult.releaseDate || TODAY_ISO,
-                      note: seasonCheckResult.headline,
-                      source: 'TMDB'
+                      releaseDate:
+                        seasonCheckResult.releaseDate || seasonCheckResult.aiNews?.releaseDate || TODAY_ISO,
+                      note: useAI ? seasonCheckResult.aiNews.headline : seasonCheckResult.headline,
+                      source: useAI ? 'Gemini AI' : 'TMDB'
                     });
                     setSeasonCheckResult(null);
                   }}
