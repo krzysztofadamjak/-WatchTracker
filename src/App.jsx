@@ -157,6 +157,23 @@ const COUNTRIES = [
   { code: 'IT', label: 'Włochy' }
 ];
 
+const PLATFORM_TO_TMDB_PROVIDER = {
+  Netflix: 8,
+  'HBO Max': 1899,
+  'Prime Video': 119,
+  'Disney+': 337,
+  'Apple TV+': 350,
+  'CANAL+': 1911
+};
+
+const QUICK_PRESETS = [
+  { label: '🇵🇱 Polski kryminał', type: 'Serial', category: 'Kryminał', country: 'PL', era: 'Wszystkie', platform: 'Wszystkie' },
+  { label: '🔥 Nowości 2025–2026', type: 'Wszystkie', category: 'Wszystkie', country: 'Wszystkie', era: 'new', platform: 'Wszystkie' },
+  { label: '🏆 Perełki 8.0+', type: 'Wszystkie', category: 'Wszystkie', country: 'Wszystkie', era: 'top', platform: 'Wszystkie' },
+  { label: '😂 Lekka komedia', type: 'Film', category: 'Komedia', country: 'Wszystkie', era: 'recent', platform: 'Wszystkie' },
+  { label: '🔪 Mroczny thriller', type: 'Film', category: 'Thriller', country: 'Wszystkie', era: 'Wszystkie', platform: 'Wszystkie' }
+];
+
 function mapGenre(genres = []) {
   for (const g of genres) {
     const id = typeof g === 'object' ? g.id : g;
@@ -431,48 +448,69 @@ async function checkNewSeasonWithTMDB(series) {
   };
 }
 
-async function getTMDBRecommendations({ seriesList, moviesList, recType, recCategory, recCountry }) {
+async function getTMDBRecommendations({
+  seriesList,
+  moviesList,
+  recType,
+  recCategory,
+  recCountry,
+  recPlatform,
+  recEra,
+  dismissedIds = [],
+  page = 1
+}) {
   const apiKey = import.meta.env.VITE_TMDB_API_KEY;
   if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY w ustawieniach Vercel.');
 
   const existingTitles = new Set(
     [...seriesList, ...moviesList].map((x) => x.title.toLowerCase().trim())
   );
-  const existingIds = new Set(
-    [...seriesList, ...moviesList].map((x) => x.tmdbId).filter(Boolean)
+  const blockedIds = new Set(
+    [...seriesList.map((x) => x.tmdbId), ...moviesList.map((x) => x.tmdbId), ...dismissedIds].filter(Boolean)
   );
 
   const hasCategory = recCategory && recCategory !== 'Wszystkie' && CATEGORY_TO_TMDB_GENRE[recCategory];
   const hasCountry = recCountry && recCountry !== 'Wszystkie';
+  const hasPlatform = recPlatform && recPlatform !== 'Wszystkie' && PLATFORM_TO_TMDB_PROVIDER[recPlatform];
+  const hasEra = recEra && recEra !== 'Wszystkie';
 
-  // Jeśli użytkownik wybrał konkretny gatunek lub kraj -> TMDB Discover
-  if (hasCategory || hasCountry) {
+  // Tryb Discover: aktywny gdy wybrano gatunek, kraj, platformę lub okres
+  if (hasCategory || hasCountry || hasPlatform || hasEra) {
     const types = recType === 'Serial' ? ['tv'] : recType === 'Film' ? ['movie'] : ['movie', 'tv'];
     const collected = [];
     const countryLabel = COUNTRIES.find((c) => c.code === recCountry)?.label || recCountry;
 
-    // Dla Polski i mniejszych rynków obniżamy próg głosów, żeby pokazać więcej seriali
-    const minVotes = hasCountry && recCountry !== 'US' ? 10 : 120;
-    const minRating = hasCountry && recCountry !== 'US' ? 6.0 : 7.0;
+    const isSmallMarket = hasCountry && recCountry !== 'US';
+    const minVotes = recEra === 'top' ? 300 : isSmallMarket ? 10 : 80;
+    const minRating = recEra === 'top' ? 8.0 : isSmallMarket ? 6.0 : 6.8;
+    const sortBy = recEra === 'top' ? 'vote_average.desc' : 'popularity.desc';
 
     for (const mediaType of types) {
-      let url = `${TMDB_BASE}/discover/${mediaType}?api_key=${apiKey}&language=pl-PL&sort_by=popularity.desc&vote_average.gte=${minRating}&vote_count.gte=${minVotes}`;
-      if (hasCategory) {
-        url += `&with_genres=${CATEGORY_TO_TMDB_GENRE[recCategory][mediaType]}`;
-      }
-      if (hasCountry) {
-        url += `&with_origin_country=${recCountry}`;
-      }
+      let url = `${TMDB_BASE}/discover/${mediaType}?api_key=${apiKey}&language=pl-PL&sort_by=${sortBy}&vote_average.gte=${minRating}&vote_count.gte=${minVotes}&page=${page}`;
+
+      if (hasCategory) url += `&with_genres=${CATEGORY_TO_TMDB_GENRE[recCategory][mediaType]}`;
+      if (hasCountry) url += `&with_origin_country=${recCountry}`;
+      if (hasPlatform) url += `&watch_region=PL&with_watch_providers=${PLATFORM_TO_TMDB_PROVIDER[recPlatform]}`;
+
+      const dateField = mediaType === 'tv' ? 'first_air_date' : 'primary_release_date';
+      if (recEra === 'new') url += `&${dateField}.gte=2025-01-01`;
+      else if (recEra === 'recent') url += `&${dateField}.gte=2021-01-01`;
+      else if (recEra === 'classic') url += `&${dateField}.lte=2014-12-31`;
 
       const res = await fetch(url);
       if (!res.ok) continue;
       const data = await res.json();
+
       (data.results || []).forEach((item) => {
         const title = item.title || item.name;
-        if (!title || existingIds.has(item.id) || existingTitles.has(title.toLowerCase())) return;
+        if (!title || blockedIds.has(item.id) || existingTitles.has(title.toLowerCase())) return;
         const reasonParts = [];
+        if (hasPlatform) reasonParts.push(recPlatform);
         if (hasCountry) reasonParts.push(countryLabel);
         if (hasCategory) reasonParts.push(recCategory);
+        if (recEra === 'new') reasonParts.push('Nowość');
+        if (recEra === 'top') reasonParts.push('Ocena 8.0+');
+
         collected.push({
           tmdbId: item.id,
           mediaType,
@@ -482,7 +520,7 @@ async function getTMDBRecommendations({ seriesList, moviesList, recType, recCate
           posterUrl: item.poster_path ? `${TMDB_IMG}${item.poster_path}` : '',
           overview: item.overview || 'Popularna produkcja pasująca do wybranych filtrów.',
           voteAverage: item.vote_average ? Number(item.vote_average.toFixed(1)) : 0,
-          reason: `Polecane: ${reasonParts.join(' • ')}`
+          reason: reasonParts.length > 0 ? `Dopasowane: ${reasonParts.join(' • ')}` : 'Polecane w TMDB'
         });
       });
     }
@@ -490,7 +528,7 @@ async function getTMDBRecommendations({ seriesList, moviesList, recType, recCate
     return collected.sort(() => Math.random() - 0.5).slice(0, 6);
   }
 
-  // W przeciwnym razie: rekomendacje na podstawie Twoich ulubionych z biblioteki
+  // Tryb domyślny: rekomendacje na podstawie Twoich ulubionych z biblioteki
   const libraryPool = [
     ...seriesList.map((s) => ({ ...s, mediaType: 'tv' })),
     ...moviesList.map((m) => ({ ...m, mediaType: 'movie' }))
@@ -500,10 +538,7 @@ async function getTMDBRecommendations({ seriesList, moviesList, recType, recCate
     return true;
   });
 
-  // Sortujemy od najwyżej ocenionych
-  const sortedSeeds = [...libraryPool].sort((a, b) => (b.rating || 0) - (a.rating || 0));
-  const seeds = sortedSeeds.slice(0, 3);
-
+  const seeds = [...libraryPool].sort((a, b) => (b.rating || 0) - (a.rating || 0)).slice(0, 4);
   const collectedMap = new Map();
 
   for (const seed of seeds) {
@@ -516,18 +551,17 @@ async function getTMDBRecommendations({ seriesList, moviesList, recType, recCate
     }
     if (!seedId) continue;
 
-    // Najpierw /recommendations, a jeśli pusto to /similar
-    let res = await fetch(`${TMDB_BASE}/${seed.mediaType}/${seedId}/recommendations?api_key=${apiKey}&language=pl-PL`);
+    let res = await fetch(`${TMDB_BASE}/${seed.mediaType}/${seedId}/recommendations?api_key=${apiKey}&language=pl-PL&page=${page}`);
     let data = res.ok ? await res.json() : { results: [] };
     if (!data.results || data.results.length === 0) {
-      res = await fetch(`${TMDB_BASE}/${seed.mediaType}/${seedId}/similar?api_key=${apiKey}&language=pl-PL`);
+      res = await fetch(`${TMDB_BASE}/${seed.mediaType}/${seedId}/similar?api_key=${apiKey}&language=pl-PL&page=${page}`);
       data = res.ok ? await res.json() : { results: [] };
     }
 
-    (data.results || []).slice(0, 6).forEach((item) => {
+    (data.results || []).slice(0, 8).forEach((item) => {
       const title = item.title || item.name;
       const key = `${seed.mediaType}_${item.id}`;
-      if (!title || existingIds.has(item.id) || existingTitles.has(title.toLowerCase()) || collectedMap.has(key)) return;
+      if (!title || blockedIds.has(item.id) || existingTitles.has(title.toLowerCase()) || collectedMap.has(key)) return;
       collectedMap.set(key, {
         tmdbId: item.id,
         mediaType: seed.mediaType,
@@ -545,7 +579,7 @@ async function getTMDBRecommendations({ seriesList, moviesList, recType, recCate
   // Jeśli biblioteka jest pusta -> pobierz najpopularniejsze z tygodnia (Trending)
   if (collectedMap.size === 0) {
     const mediaPath = recType === 'Serial' ? 'tv' : recType === 'Film' ? 'movie' : 'all';
-    const res = await fetch(`${TMDB_BASE}/trending/${mediaPath}/week?api_key=${apiKey}&language=pl-PL`);
+    const res = await fetch(`${TMDB_BASE}/trending/${mediaPath}/week?api_key=${apiKey}&language=pl-PL&page=${page}`);
     if (res.ok) {
       const data = await res.json();
       (data.results || [])
@@ -554,7 +588,7 @@ async function getTMDBRecommendations({ seriesList, moviesList, recType, recCate
         .forEach((item) => {
           const mType = item.media_type || mediaPath;
           const title = item.title || item.name;
-          if (!title) return;
+          if (!title || blockedIds.has(item.id)) return;
           collectedMap.set(`${mType}_${item.id}`, {
             tmdbId: item.id,
             mediaType: mType,
@@ -622,6 +656,10 @@ export default function App() {
   const [recType, setRecType] = useState('Wszystkie');
   const [recCategory, setRecCategory] = useState('Wszystkie');
   const [recCountry, setRecCountry] = useState('Wszystkie');
+  const [recPlatform, setRecPlatform] = useState('Wszystkie');
+  const [recEra, setRecEra] = useState('Wszystkie');
+  const [recPage, setRecPage] = useState(1);
+  const [dismissedRecs, setDismissedRecs] = useState([]);
   const [recLoading, setRecLoading] = useState(false);
   const [recResults, setRecResults] = useState([]);
   const [recError, setRecError] = useState('');
@@ -887,6 +925,7 @@ export default function App() {
         });
         showToast(`Dodano serial "${details.title}" (${details.episodes.length} odc.)!`);
       }
+      setRecResults((prev) => prev.filter((r) => r.tmdbId !== item.tmdbId));
       setShowTMDBModal(false);
     } catch {
       showToast('Nie udało się pobrać szczegółów z TMDB.', 'error');
@@ -1061,21 +1100,25 @@ export default function App() {
     }
   };
 
-  const handleGetRecommendations = async (e) => {
-    e.preventDefault();
+  const fetchRecs = async (overrides = {}) => {
     setRecLoading(true);
     setRecError('');
-    setRecResults([]);
+    const nextPage = overrides.page ?? 1;
     try {
       const recs = await getTMDBRecommendations({
         seriesList,
         moviesList,
-        recType,
-        recCategory,
-        recCountry
+        recType: overrides.type ?? recType,
+        recCategory: overrides.category ?? recCategory,
+        recCountry: overrides.country ?? recCountry,
+        recPlatform: overrides.platform ?? recPlatform,
+        recEra: overrides.era ?? recEra,
+        dismissedIds: dismissedRecs,
+        page: nextPage
       });
+      setRecPage(nextPage);
       if (recs.length === 0) {
-        setRecError('Nie znaleziono nowych propozycji. Zmień filtry lub dodaj więcej tytułów.');
+        setRecError('Brak nowych propozycji dla tych filtrów. Spróbuj zmienić ustawienia.');
       }
       setRecResults(recs);
     } catch (err) {
@@ -1083,6 +1126,32 @@ export default function App() {
     } finally {
       setRecLoading(false);
     }
+  };
+
+  const handleGetRecommendations = (e) => {
+    e.preventDefault();
+    fetchRecs({ page: 1 });
+  };
+
+  const applyPreset = (p) => {
+    setRecType(p.type);
+    setRecCategory(p.category);
+    setRecCountry(p.country);
+    setRecPlatform(p.platform);
+    setRecEra(p.era);
+    fetchRecs({
+      type: p.type,
+      category: p.category,
+      country: p.country,
+      platform: p.platform,
+      era: p.era,
+      page: 1
+    });
+  };
+
+  const dismissRec = (tmdbId) => {
+    setDismissedRecs((prev) => [...prev, tmdbId]);
+    setRecResults((prev) => prev.filter((r) => r.tmdbId !== tmdbId));
   };
 
   const handleRandomPick = () => {
@@ -2006,14 +2075,28 @@ export default function App() {
                 <h2 className="text-lg font-bold">Co dziś obejrzeć? (TMDB)</h2>
               </div>
               <p className="text-xs text-slate-400">
-                Pobiera polecane tytuły bezpośrednio z bazy TMDB na podstawie Twoich najwyżej ocenionych filmów i seriali lub wybranych filtrów — bez limitów AI.
+                Wybierz szybki preset albo ustaw własne filtry (platforma w Polsce, kraj, gatunek, okres) — bez limitów AI.
               </p>
 
+              {/* SZYBKIE PRESETY */}
+              <div className="flex flex-wrap gap-1.5">
+                {QUICK_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => applyPreset(p)}
+                    className="text-xs bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/50 text-slate-300 px-2.5 py-1.5 rounded-lg transition"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+
               <form onSubmit={handleGetRecommendations} className="space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                   <div>
                     <label className="text-[11px] text-slate-400 mb-1 block">Typ</label>
-                    <select value={recType} onChange={(e) => setRecType(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                    <select value={recType} onChange={(e) => setRecType(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
                       <option value="Wszystkie">Filmy i seriale</option>
                       <option value="Film">Tylko filmy</option>
                       <option value="Serial">Tylko seriale</option>
@@ -2021,26 +2104,56 @@ export default function App() {
                   </div>
                   <div>
                     <label className="text-[11px] text-slate-400 mb-1 block">Gatunek</label>
-                    <select value={recCategory} onChange={(e) => setRecCategory(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                    <select value={recCategory} onChange={(e) => setRecCategory(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
                       <option value="Wszystkie">Wg moich ocen / dowolny</option>
                       {Object.keys(CATEGORY_TO_TMDB_GENRE).map((c) => <option key={c} value={c}>{c}</option>)}
                     </select>
                   </div>
                   <div>
                     <label className="text-[11px] text-slate-400 mb-1 block">Kraj</label>
-                    <select value={recCountry} onChange={(e) => setRecCountry(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-sm">
+                    <select value={recCountry} onChange={(e) => setRecCountry(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
                       {COUNTRIES.map((c) => <option key={c.code} value={c.code}>{c.label}</option>)}
                     </select>
                   </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">Platforma (PL)</label>
+                    <select value={recPlatform} onChange={(e) => setRecPlatform(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
+                      <option value="Wszystkie">Dowolna</option>
+                      {Object.keys(PLATFORM_TO_TMDB_PROVIDER).map((p) => <option key={p} value={p}>{p}</option>)}
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    <label className="text-[11px] text-slate-400 mb-1 block">Okres / Jakość</label>
+                    <select value={recEra} onChange={(e) => setRecEra(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-2 text-xs">
+                      <option value="Wszystkie">Dowolne lata</option>
+                      <option value="new">Nowości (2025–2026)</option>
+                      <option value="recent">Ostatnie 5 lat (2021+)</option>
+                      <option value="classic">Klasyki (do 2014)</option>
+                      <option value="top">Tylko perełki (ocena 8.0+)</option>
+                    </select>
+                  </div>
                 </div>
-                <button
-                  type="submit"
-                  disabled={recLoading}
-                  className="w-full bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white font-semibold py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50 transition"
-                >
-                  {recLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                  Pokaż polecane tytuły
-                </button>
+
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    disabled={recLoading}
+                    className="flex-1 bg-gradient-to-r from-emerald-500 to-blue-600 hover:from-emerald-400 hover:to-blue-500 text-white font-semibold py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50 transition"
+                  >
+                    {recLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                    Pokaż polecane
+                  </button>
+                  {recResults.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={recLoading}
+                      onClick={() => fetchRecs({ page: recPage >= 5 ? 1 : recPage + 1 })}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium px-3.5 py-2.5 rounded-xl text-xs transition"
+                    >
+                      Inne →
+                    </button>
+                  )}
+                </div>
               </form>
 
               {recError && <p className="text-xs text-rose-400">{recError}</p>}
@@ -2065,14 +2178,23 @@ export default function App() {
                       <p className="text-[11px] text-blue-300 truncate">{rec.reason}</p>
                       <p className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">{rec.overview}</p>
                     </div>
-                    <button
-                      onClick={() => handleAddFromTMDB(rec)}
-                      disabled={tmdbAddingId === rec.tmdbId}
-                      className="shrink-0 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-3 py-2 rounded-lg flex items-center gap-1 transition"
-                    >
-                      {tmdbAddingId === rec.tmdbId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-                      Dodaj
-                    </button>
+                    <div className="flex flex-col gap-1.5 shrink-0">
+                      <button
+                        onClick={() => handleAddFromTMDB(rec)}
+                        disabled={tmdbAddingId === rec.tmdbId}
+                        className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1 transition"
+                      >
+                        {tmdbAddingId === rec.tmdbId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                        Dodaj
+                      </button>
+                      <button
+                        onClick={() => dismissRec(rec.tmdbId)}
+                        title="Nie interesuje mnie"
+                        className="bg-slate-900 hover:bg-rose-950 text-slate-400 hover:text-rose-300 border border-slate-800 text-[11px] px-2 py-1 rounded-lg transition"
+                      >
+                        Odrzuć
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
