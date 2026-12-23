@@ -512,11 +512,12 @@ async function checkNewSeasonWithTMDB(series) {
   };
 }
 
-// --- GEMINI AI: POJEDYNCZE ZAPYTANIE NA ŻĄDANIE (BEZ PĘTLI) ---
-let cachedSingleGeminiModel = null;
+// --- GEMINI AI: INTELIGENTNY WYBÓR MODELU (MAX 3 PRÓBY PRZY 404, STOP PRZY 429) ---
+let cachedGeminiModelList = null;
 
-async function pickSingleGeminiModel(apiKey) {
-  if (cachedSingleGeminiModel) return cachedSingleGeminiModel;
+async function getTopGeminiFlashModels(apiKey) {
+  if (cachedGeminiModelList && cachedGeminiModelList.length > 0) return cachedGeminiModelList;
+
   try {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
     if (res.ok) {
@@ -526,37 +527,39 @@ async function pickSingleGeminiModel(apiKey) {
           (m) =>
             m.supportedGenerationMethods?.includes('generateContent') &&
             m.name.includes('gemini') &&
-            m.name.includes('flash') &&
             !m.name.includes('embedding') &&
             !m.name.includes('tts') &&
             !m.name.includes('image') &&
-            !m.name.includes('vision')
+            !m.name.includes('vision') &&
+            !m.name.includes('audio')
         )
         .map((m) => m.name.replace('models/', ''));
 
       valid.sort((a, b) => {
         const score = (name) => {
           let s = 0;
-          if (name.includes('2.5')) s += 40;
+          if (name.includes('flash')) s += 100;
+          if (name.includes('3.')) s += 50;
+          else if (name.includes('2.5')) s += 40;
           else if (name.includes('2.0')) s += 30;
-          else if (name.includes('3.')) s += 25;
-          else if (name.includes('1.5')) s += 20;
           if (name.includes('lite')) s -= 5;
+          if (name.includes('preview') || name.includes('exp')) s -= 2;
           return s;
         };
         return score(b) - score(a);
       });
 
+      console.log('Dostępne modele Gemini dla Twojego klucza:', valid);
       if (valid.length > 0) {
-        cachedSingleGeminiModel = valid[0];
-        return cachedSingleGeminiModel;
+        cachedGeminiModelList = valid.slice(0, 3);
+        return cachedGeminiModelList;
       }
     }
   } catch (e) {
-    console.warn('Używam domyślnego modelu Gemini:', e);
+    console.warn('Nie udało się pobrać listy modeli Gemini:', e);
   }
-  cachedSingleGeminiModel = 'gemini-2.5-flash';
-  return cachedSingleGeminiModel;
+
+  return ['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.0-flash'];
 }
 
 async function checkSeasonNewsWithAI(title) {
@@ -565,9 +568,7 @@ async function checkSeasonNewsWithAI(title) {
     throw new Error('Brak klucza VITE_GEMINI_API_KEY w ustawieniach Vercel.');
   }
 
-  const model = await pickSingleGeminiModel(apiKey);
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-
+  const models = await getTopGeminiFlashModels(apiKey);
   const prompt = `Sprawdź aktualne informacje i newsy w sieci o kontynuacji lub nowym sezonie serialu "${title}" (dzisiejsza data: ${TODAY_ISO}).
 Zwróć WYŁĄCZNIE poprawny obiekt JSON bez żadnego dodatkowego tekstu ani znaczników markdown:
 {
@@ -578,49 +579,64 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON bez żadnego dodatkowego tekstu ani zna
   "suggestedPlannerTitle": "${title} — premiera nowego sezonu"
 }`;
 
-  // Wysyłamy jedno konkretne zapytanie z Google Search (w razie błędu 400 jednorazowy fallback bez narzędzia)
-  let res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      tools: [{ google_search: {} }]
-    })
-  });
+  let lastError = 'Żaden z modeli Gemini nie odpowiedział poprawnie.';
 
-  if (res.status === 400) {
-    res = await fetch(url, {
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+    let res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }]
+        contents: [{ parts: [{ text: prompt }] }],
+        tools: [{ google_search: {} }]
       })
     });
+
+    if (res.status === 400) {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }]
+        })
+      });
+    }
+
+    if (res.status === 429) {
+      throw new Error(`Wyczerpany darmowy limit zapytań Gemini API (429) dla ${model}. Spróbuj za minutę.`);
+    }
+
+    if (res.status === 404) {
+      lastError = `Model ${model} zwrócił 404 (niedostępny).`;
+      continue;
+    }
+
+    if (!res.ok) {
+      lastError = `Błąd Gemini API (${res.status}) dla modelu ${model}.`;
+      continue;
+    }
+
+    const data = await res.json();
+    const rawText =
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text || '')
+        .join('')
+        .trim() || '';
+
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) throw new Error('Nie udało się odczytać odpowiedzi JSON z Gemini AI.');
+    const parsed = JSON.parse(jsonMatch[0]);
+
+    cachedGeminiModelList = [model];
+    return {
+      ...parsed,
+      checkedAt: TODAY_ISO,
+      model
+    };
   }
 
-  if (res.status === 429) {
-    throw new Error('Wyczerpany darmowy limit zapytań Gemini API (429). Spróbuj ponownie za chwilę.');
-  }
-  if (!res.ok) {
-    throw new Error(`Błąd Gemini API (${res.status}) dla modelu ${model}.`);
-  }
-
-  const data = await res.json();
-  const rawText =
-    data?.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text || '')
-      .join('')
-      .trim() || '';
-
-  const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) throw new Error('Nie udało się odczytać odpowiedzi JSON z Gemini AI.');
-  const parsed = JSON.parse(jsonMatch[0]);
-
-  return {
-    ...parsed,
-    checkedAt: TODAY_ISO,
-    model
-  };
+  throw new Error(lastError);
 }
 
 async function getTMDBRecommendations({
@@ -3124,7 +3140,7 @@ export default function App() {
               >
                 {aiNewsLoading ? (
                   <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Szukam newsów (1 zapytanie AI)...
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Szukam newsów (AI)...
                   </>
                 ) : (
                   <>
