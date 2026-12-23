@@ -54,7 +54,11 @@ import {
   Download,
   ExternalLink,
   RotateCcw,
-  Flame
+  Flame,
+  Tag,
+  Database,
+  Upload,
+  Info
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -110,6 +114,15 @@ const CATEGORIES = [
 
 const STATUSES = ['Wszystkie', 'Ukończony', 'W trakcie', 'Do obejrzenia'];
 
+const SUGGESTED_TAGS = [
+  'Na weekend',
+  'Krótkie odcinki',
+  'Do obejrzenia razem',
+  'Klasyk',
+  'Priorytet',
+  'Na wieczór'
+];
+
 const PIE_COLORS = [
   '#10b981',
   '#3b82f6',
@@ -125,6 +138,9 @@ const TODAY_ISO = new Date().toISOString().split('T')[0];
 
 const TMDB_BASE = 'https://api.themoviedb.org/3';
 const TMDB_IMG = 'https://image.tmdb.org/t/p/w500';
+const TMDB_PROFILE = 'https://image.tmdb.org/t/p/w185';
+const TMDB_LOGO = 'https://image.tmdb.org/t/p/w92';
+
 const GENRE_MAP = {
   80: 'Kryminał',
   18: 'Dramat',
@@ -197,6 +213,7 @@ const SAMPLE_SERIES = [
     rating: 9,
     episodeDuration: 52,
     notes: 'Kontynuacja hitowej serii o Dexterze.',
+    tags: ['Priorytet'],
     votes: [],
     episodes: [
       { id: 'ep1', season: 2, number: 1, title: 'Odcinek 1', releaseDate: '2026-11-10', watched: true },
@@ -212,6 +229,7 @@ const SAMPLE_SERIES = [
     rating: 8,
     episodeDuration: 45,
     notes: 'Miniserial dokumentalny.',
+    tags: ['Na weekend'],
     votes: [],
     episodes: [
       { id: 'ep1', season: 1, number: 1, title: 'Odcinek 1', releaseDate: '2025-12-01', watched: true },
@@ -226,6 +244,7 @@ const SAMPLE_SERIES = [
     rating: 8,
     episodeDuration: 28,
     notes: 'Szósty sezon polskiej wersji biura.',
+    tags: ['Krótkie odcinki'],
     votes: [],
     episodes: [
       { id: 'ep1', season: 6, number: 1, title: 'Powrót do biura', releaseDate: '2026-10-15', watched: true },
@@ -241,6 +260,7 @@ const SAMPLE_SERIES = [
     rating: 7,
     episodeDuration: 44,
     notes: 'Do obejrzenia w wolny weekend.',
+    tags: ['Na weekend'],
     votes: [],
     episodes: [
       { id: 'ep1', season: 1, number: 1, title: 'Odcinek 1', releaseDate: '2024-05-01', watched: false },
@@ -259,6 +279,7 @@ const SAMPLE_MOVIES = [
     duration: 149,
     rating: 9,
     watched: true,
+    tags: ['Klasyk'],
     votes: [],
     notes: 'Świetny zwrot akcji.'
   }
@@ -296,6 +317,50 @@ function getSeriesStats(series) {
 function formatHours(minutes) {
   const hrs = minutes / 60;
   return hrs < 10 ? hrs.toFixed(1) : Math.round(hrs).toString();
+}
+
+function triggerDownload(content, filename, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function escapeCsvCell(val) {
+  const str = String(val ?? '').replace(/\r?\n/g, ' ');
+  if (str.includes(';') || str.includes(',') || str.includes('"')) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function parseCsvLine(line, delimiter) {
+  const result = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      result.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  result.push(current.trim());
+  return result;
 }
 
 // --- KALENDARZ: GOOGLE CALENDAR + PLIK .ICS ---
@@ -343,19 +408,11 @@ function downloadICS(item) {
     'END:VCALENDAR'
   ].join('\r\n');
 
-  const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
   const slug = (item.title || 'premiera').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  a.href = url;
-  a.download = `${slug || 'premiera'}.ics`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  triggerDownload(icsContent, `${slug || 'premiera'}.ics`, 'text/calendar;charset=utf-8');
 }
 
-// --- TMDB API (PLAKATY, ZWIASTUNY, ODCINKI, REKOMENDACJE, NOWE SEZONY) ---
+// --- TMDB API (PLAKATY, ZWIASTUNY, ODCINKI, OBSADA, VOD PL, REKOMENDACJE, NOWE SEZONY) ---
 async function searchTMDB(query) {
   const apiKey = import.meta.env.VITE_TMDB_API_KEY;
   if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY w ustawieniach Vercel.');
@@ -461,6 +518,78 @@ async function getTMDBDetails(tmdbId, mediaType) {
       episodes.length > 0
         ? episodes
         : [{ id: `ep_${Date.now()}`, season: 1, number: 1, title: 'Odcinek 1', releaseDate: TODAY_ISO, watched: false }]
+  };
+}
+
+// Pełna karta tytułu: obsada (/credits) + gdzie obejrzeć / wypożyczyć w Polsce (/watch/providers)
+async function getTMDBRichCard(item, mediaType) {
+  const apiKey = import.meta.env.VITE_TMDB_API_KEY;
+  if (!apiKey) throw new Error('Brak klucza VITE_TMDB_API_KEY.');
+
+  let tmdbId = item.tmdbId;
+  if (!tmdbId) {
+    const cleanTitle = item.title.replace(/\s+s\d+$/i, '').trim();
+    const found = await searchTMDB(cleanTitle);
+    const match = found.find((r) => r.mediaType === mediaType) || found[0];
+    if (!match) throw new Error('Nie znaleziono szczegółów tego tytułu w bazie TMDB.');
+    tmdbId = match.tmdbId;
+  }
+
+  const res = await fetch(
+    `${TMDB_BASE}/${mediaType}/${tmdbId}?api_key=${apiKey}&language=pl-PL&append_to_response=credits,watch/providers,videos`
+  );
+  if (!res.ok) throw new Error(`Błąd TMDB (${res.status})`);
+  const d = await res.json();
+
+  let videos = d.videos?.results || [];
+  if (videos.length === 0) {
+    const vidRes = await fetch(`${TMDB_BASE}/${mediaType}/${tmdbId}/videos?api_key=${apiKey}&language=en-US`);
+    if (vidRes.ok) {
+      const vidData = await vidRes.json();
+      videos = vidData.results || [];
+    }
+  }
+  const trailer =
+    videos.find((v) => v.site === 'YouTube' && v.type === 'Trailer') ||
+    videos.find((v) => v.site === 'YouTube');
+  const trailerUrl = trailer ? `https://www.youtube.com/watch?v=${trailer.key}` : item.trailerUrl || '';
+
+  const cast = (d.credits?.cast || []).slice(0, 8).map((actor) => ({
+    id: actor.id,
+    name: actor.name,
+    character: actor.character || '',
+    profileUrl: actor.profile_path ? `${TMDB_PROFILE}${actor.profile_path}` : ''
+  }));
+
+  const plWatch = d['watch/providers']?.results?.PL || {};
+  const mapProviders = (arr = []) =>
+    arr.map((p) => ({
+      id: p.provider_id,
+      name: p.provider_name,
+      logoUrl: p.logo_path ? `${TMDB_LOGO}${p.logo_path}` : ''
+    }));
+
+  return {
+    tmdbId,
+    title: d.title || d.name || item.title,
+    tagline: d.tagline || '',
+    overview: d.overview || item.notes || 'Brak opisu po polsku.',
+    posterUrl: d.poster_path ? `${TMDB_IMG}${d.poster_path}` : item.posterUrl || '',
+    releaseYear: (d.release_date || d.first_air_date || item.releaseYear || '').slice(0, 4),
+    voteAverage: d.vote_average ? Number(d.vote_average.toFixed(1)) : 0,
+    genres: (d.genres || []).map((g) => g.name),
+    runtimeInfo:
+      mediaType === 'movie'
+        ? `${d.runtime || item.duration || 120} min`
+        : `${d.number_of_seasons || 1} sezon(ów) • ${d.number_of_episodes || '?'} odc.`,
+    trailerUrl,
+    cast,
+    providersPL: {
+      flatrate: mapProviders(plWatch.flatrate),
+      rent: mapProviders(plWatch.rent),
+      buy: mapProviders(plWatch.buy),
+      link: plWatch.link || ''
+    }
   };
 }
 
@@ -818,9 +947,10 @@ export default function App() {
   const [plannerList, setPlannerList] = useState([]);
   const [dataLoading, setDataLoading] = useState(false);
 
-  // Filtry
+  // Filtry (w tym tagi / kolekcje)
   const [platformFilter, setPlatformFilter] = useState('Wszystkie');
   const [statusFilter, setStatusFilter] = useState('Wszystkie');
+  const [tagFilter, setTagFilter] = useState('Wszystkie');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedSeriesId, setExpandedSeriesId] = useState(null);
 
@@ -828,7 +958,14 @@ export default function App() {
   const [showTMDBModal, setShowTMDBModal] = useState(false);
   const [showManualSeriesModal, setShowManualSeriesModal] = useState(false);
   const [showManualMovieModal, setShowManualMovieModal] = useState(false);
+  const [showBackupModal, setShowBackupModal] = useState(false);
+  const [importLoading, setImportLoading] = useState(false);
   const [toast, setToast] = useState(null);
+
+  // Pełna karta tytułu (Obsada + gdzie obejrzeć/wypożyczyć + Tagi)
+  const [titleCardState, setTitleCardState] = useState(null);
+  const [customTagInput, setCustomTagInput] = useState('');
+  const [inlineTagInputs, setInlineTagInputs] = useState({});
 
   // TMDB stany
   const [tmdbQuery, setTmdbQuery] = useState('');
@@ -1052,6 +1189,282 @@ export default function App() {
     await updateDoc(getDocRef(colName, item.id), { votes: updated });
   };
 
+  // --- WŁASNE KOLEKCJE / TAGI ---
+  const allUsedTags = useMemo(() => {
+    const set = new Set();
+    [...seriesList, ...moviesList].forEach((item) => {
+      if (Array.isArray(item.tags)) {
+        item.tags.forEach((t) => {
+          if (t && t.trim()) set.add(t.trim());
+        });
+      }
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pl'));
+  }, [seriesList, moviesList]);
+
+  const toggleTagOnItem = async (colName, item, rawTag) => {
+    if (!user) return;
+    const tag = rawTag.trim();
+    if (!tag) return;
+    const current = Array.isArray(item.tags) ? item.tags : [];
+    const exists = current.includes(tag);
+    const updated = exists ? current.filter((t) => t !== tag) : [...current, tag];
+    await updateDoc(getDocRef(colName, item.id), { tags: updated });
+    setTitleCardState((prev) =>
+      prev && prev.item.id === item.id && prev.colName === colName
+        ? { ...prev, item: { ...prev.item, tags: updated } }
+        : prev
+    );
+  };
+
+  const addCustomTagToItem = async (colName, item, rawTag) => {
+    if (!user) return;
+    const tag = rawTag.trim();
+    if (!tag) return;
+    const current = Array.isArray(item.tags) ? item.tags : [];
+    if (current.includes(tag)) return;
+    const updated = [...current, tag];
+    await updateDoc(getDocRef(colName, item.id), { tags: updated });
+    setTitleCardState((prev) =>
+      prev && prev.item.id === item.id && prev.colName === colName
+        ? { ...prev, item: { ...prev.item, tags: updated } }
+        : prev
+    );
+    showToast(`Dodano tag „${tag}”`);
+  };
+
+  // --- PEŁNA KARTA TYTUŁU (OBSADA + GDZIE WYPOŻYCZYĆ W POLSCE) ---
+  const openTitleCard = async (item, colName) => {
+    const mediaType = colName === 'series' ? 'tv' : 'movie';
+    setCustomTagInput('');
+    setTitleCardState({
+      item,
+      colName,
+      mediaType,
+      loading: true,
+      data: null,
+      error: ''
+    });
+
+    try {
+      const richData = await getTMDBRichCard(item, mediaType);
+      setTitleCardState((prev) => (prev ? { ...prev, loading: false, data: richData } : null));
+    } catch (err) {
+      setTitleCardState((prev) =>
+        prev ? { ...prev, loading: false, error: err.message || 'Nie udało się pobrać danych z TMDB.' } : null
+      );
+    }
+  };
+
+  // --- IMPORT / EKSPORT BIBLIOTEKI (JSON / CSV) ---
+  const handleExportJSON = () => {
+    const payload = {
+      app: 'WatchTracker',
+      exportedAt: new Date().toISOString(),
+      series: seriesList.map(({ id, ...rest }) => rest),
+      movies: moviesList.map(({ id, ...rest }) => rest),
+      planner: plannerList.map(({ id, ...rest }) => rest)
+    };
+    triggerDownload(
+      JSON.stringify(payload, null, 2),
+      `watchtracker-backup-${TODAY_ISO}.json`,
+      'application/json;charset=utf-8'
+    );
+    showToast('Pobrano pełną kopię zapasową (.json)!');
+  };
+
+  const handleExportCSV = () => {
+    const headers = ['Typ', 'Tytuł', 'Platforma', 'Kategoria', 'Status', 'Ocena', 'Rok/Odcinki', 'Tagi', 'Uwagi'];
+    const rows = [headers.map(escapeCsvCell).join(';')];
+
+    seriesList.forEach((s) => {
+      const st = getSeriesStats(s);
+      rows.push(
+        [
+          'Serial',
+          s.title,
+          s.platform || 'Inna',
+          s.category || 'Inna',
+          st.status,
+          s.rating || 0,
+          `${st.watched}/${st.total} odc.`,
+          (s.tags || []).join(', '),
+          s.notes || ''
+        ]
+          .map(escapeCsvCell)
+          .join(';')
+      );
+    });
+
+    moviesList.forEach((m) => {
+      rows.push(
+        [
+          'Film',
+          m.title,
+          m.platform || 'Inna',
+          m.category || 'Inna',
+          m.watched ? 'Ukończony' : 'Do obejrzenia',
+          m.rating || 0,
+          m.releaseYear || '',
+          (m.tags || []).join(', '),
+          m.notes || ''
+        ]
+          .map(escapeCsvCell)
+          .join(';')
+      );
+    });
+
+    triggerDownload('\uFEFF' + rows.join('\r\n'), `watchtracker-biblioteka-${TODAY_ISO}.csv`, 'text/csv;charset=utf-8');
+    showToast('Wyeksportowano bibliotekę do pliku CSV (Excel)!');
+  };
+
+  const handleImportFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !user) return;
+
+    setImportLoading(true);
+    try {
+      const text = (await file.text()).replace(/^\uFEFF/, '').trim();
+      const existingSeriesTitles = new Set(seriesList.map((s) => s.title.toLowerCase().trim()));
+      const existingMovieTitles = new Set(moviesList.map((m) => m.title.toLowerCase().trim()));
+      let addedSeries = 0;
+      let addedMovies = 0;
+      let addedPlanner = 0;
+
+      if (file.name.toLowerCase().endsWith('.json')) {
+        const parsed = JSON.parse(text);
+        const sArr = Array.isArray(parsed.series) ? parsed.series : [];
+        const mArr = Array.isArray(parsed.movies) ? parsed.movies : [];
+        const pArr = Array.isArray(parsed.planner) ? parsed.planner : [];
+
+        for (const s of sArr) {
+          if (!s.title || existingSeriesTitles.has(s.title.toLowerCase().trim())) continue;
+          const { id, ...clean } = s;
+          await addDoc(getColRef('series'), {
+            ...clean,
+            tags: Array.isArray(clean.tags) ? clean.tags : [],
+            votes: Array.isArray(clean.votes) ? clean.votes : []
+          });
+          existingSeriesTitles.add(s.title.toLowerCase().trim());
+          addedSeries++;
+        }
+
+        for (const m of mArr) {
+          if (!m.title || existingMovieTitles.has(m.title.toLowerCase().trim())) continue;
+          const { id, ...clean } = m;
+          await addDoc(getColRef('movies'), {
+            ...clean,
+            tags: Array.isArray(clean.tags) ? clean.tags : [],
+            votes: Array.isArray(clean.votes) ? clean.votes : []
+          });
+          existingMovieTitles.add(m.title.toLowerCase().trim());
+          addedMovies++;
+        }
+
+        for (const p of pArr) {
+          if (!p.title) continue;
+          const { id, ...clean } = p;
+          await addDoc(getColRef('planner'), clean);
+          addedPlanner++;
+        }
+
+        showToast(`Zaimportowano z JSON: ${addedSeries} seriali, ${addedMovies} filmów, ${addedPlanner} premier!`);
+      } else {
+        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        if (lines.length < 2) throw new Error('Plik CSV jest pusty lub nie zawiera wierszy z danymi.');
+
+        const delimiter = (lines[0].match(/;/g) || []).length >= (lines[0].match(/,/g) || []).length ? ';' : ',';
+        const headers = parseCsvLine(lines[0], delimiter).map((h) => h.toLowerCase());
+
+        const findIdx = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
+        const idxType = findIdx(['typ', 'type']);
+        const idxTitle = findIdx(['tytuł', 'tytul', 'title', 'nazwa']);
+        const idxPlatform = findIdx(['platform', 'serwis']);
+        const idxCategory = findIdx(['kategor', 'gatun', 'genre', 'category']);
+        const idxStatus = findIdx(['status', 'obejrzan', 'watched']);
+        const idxRating = findIdx(['ocen', 'rating']);
+        const idxTags = findIdx(['tag', 'kolekcj', 'etykiet']);
+        const idxNotes = findIdx(['uwag', 'opis', 'notat', 'note']);
+
+        if (idxTitle === -1) {
+          throw new Error('Nie znaleziono kolumny „Tytuł” (lub „Title”) w pierwszym wierszu pliku CSV.');
+        }
+
+        for (let i = 1; i < lines.length; i++) {
+          const cols = parseCsvLine(lines[i], delimiter);
+          const title = (cols[idxTitle] || '').trim();
+          if (!title) continue;
+
+          const typeRaw = (idxType >= 0 ? cols[idxType] : 'Serial').toLowerCase();
+          const isMovie = typeRaw.includes('film') || typeRaw.includes('movie');
+          const platformRaw = idxPlatform >= 0 ? cols[idxPlatform] : 'Inna';
+          const platform = PLATFORMS.find((p) => p.toLowerCase() === platformRaw.toLowerCase()) || 'Inna';
+          const categoryRaw = idxCategory >= 0 ? cols[idxCategory] : 'Inna';
+          const category = CATEGORIES.find((c) => c.toLowerCase() === categoryRaw.toLowerCase()) || 'Inna';
+          const statusRaw = (idxStatus >= 0 ? cols[idxStatus] : '').toLowerCase();
+          const isWatched = statusRaw.includes('ukończ') || statusRaw.includes('obejrz') || statusRaw === 'tak' || statusRaw === 'true';
+          const rating = idxRating >= 0 ? Math.min(10, Math.max(0, Number(cols[idxRating]) || 0)) : 0;
+          const tags =
+            idxTags >= 0 && cols[idxTags]
+              ? cols[idxTags].split(',').map((t) => t.trim()).filter(Boolean)
+              : [];
+          const notes = idxNotes >= 0 ? cols[idxNotes] || '' : '';
+
+          if (isMovie) {
+            if (existingMovieTitles.has(title.toLowerCase())) continue;
+            await addDoc(getColRef('movies'), {
+              title,
+              platform,
+              category,
+              releaseYear: '',
+              duration: 120,
+              rating,
+              watched: isWatched,
+              tags,
+              votes: [],
+              notes
+            });
+            existingMovieTitles.add(title.toLowerCase());
+            addedMovies++;
+          } else {
+            if (existingSeriesTitles.has(title.toLowerCase())) continue;
+            await addDoc(getColRef('series'), {
+              title,
+              platform,
+              category,
+              episodeDuration: 45,
+              rating,
+              tags,
+              votes: [],
+              notes,
+              episodes: [
+                {
+                  id: `ep_csv_${Date.now()}_${i}`,
+                  season: 1,
+                  number: 1,
+                  title: 'Odcinek 1',
+                  releaseDate: TODAY_ISO,
+                  watched: isWatched
+                }
+              ]
+            });
+            existingSeriesTitles.add(title.toLowerCase());
+            addedSeries++;
+          }
+        }
+
+        showToast(`Zaimportowano z CSV: ${addedSeries} seriali i ${addedMovies} filmów!`);
+      }
+      setShowBackupModal(false);
+    } catch (err) {
+      console.error('Błąd importu:', err);
+      showToast(err.message || 'Nie udało się zaimportować pliku.', 'error');
+    } finally {
+      setImportLoading(false);
+    }
+  };
+
   // --- ŁADOWANIE PRZYKŁADOWYCH DANYCH ---
   const loadSampleData = async () => {
     if (!user) return;
@@ -1101,6 +1514,7 @@ export default function App() {
           trailerUrl: details.trailerUrl,
           rating: 0,
           watched: false,
+          tags: [],
           votes: [],
           notes: details.notes
         });
@@ -1115,6 +1529,7 @@ export default function App() {
           posterUrl: details.posterUrl,
           trailerUrl: details.trailerUrl,
           rating: 0,
+          tags: [],
           votes: [],
           notes: details.notes,
           episodes: details.episodes
@@ -1205,6 +1620,7 @@ export default function App() {
       episodeDuration: Number(newSeries.episodeDuration) || 45,
       rating: Number(newSeries.rating) || 0,
       notes: newSeries.notes,
+      tags: [],
       votes: [],
       episodes
     });
@@ -1289,6 +1705,7 @@ export default function App() {
       title: newMovie.title.trim(),
       duration: Number(newMovie.duration) || 120,
       rating: Number(newMovie.rating) || 0,
+      tags: [],
       votes: []
     });
     setShowManualMovieModal(false);
@@ -1542,18 +1959,20 @@ export default function App() {
       const stats = getSeriesStats(s);
       if (platformFilter !== 'Wszystkie' && s.platform !== platformFilter) return false;
       if (statusFilter !== 'Wszystkie' && stats.status !== statusFilter) return false;
+      if (tagFilter !== 'Wszystkie' && !(Array.isArray(s.tags) && s.tags.includes(tagFilter))) return false;
       if (searchQuery && !s.title.toLowerCase().includes(searchQuery.toLowerCase())) return false;
       return true;
     });
-  }, [seriesList, platformFilter, statusFilter, searchQuery]);
+  }, [seriesList, platformFilter, statusFilter, tagFilter, searchQuery]);
 
   const filteredMovies = useMemo(() => {
     return moviesList.filter((m) => {
       if (platformFilter !== 'Wszystkie' && m.platform !== platformFilter) return false;
+      if (tagFilter !== 'Wszystkie' && !(Array.isArray(m.tags) && m.tags.includes(tagFilter))) return false;
       if (searchQuery && !m.title.toLowerCase().includes(searchQuery.toLowerCase())) return false;
       return true;
     });
-  }, [moviesList, platformFilter, searchQuery]);
+  }, [moviesList, platformFilter, tagFilter, searchQuery]);
 
   const kpi = useMemo(() => {
     let completed = 0;
@@ -1835,6 +2254,14 @@ export default function App() {
           {/* PRZYCISKI AKCJI */}
           <div className="flex items-center gap-2">
             <button
+              onClick={() => setShowBackupModal(true)}
+              title="Import / Eksport biblioteki (JSON / CSV)"
+              className="p-2 rounded-xl border bg-slate-950 border-slate-800 text-slate-400 hover:text-white transition"
+            >
+              <Database className="w-4 h-4" />
+            </button>
+
+            <button
               onClick={() => setShowRoomModal(true)}
               title="Wspólna lista (tryb dla dwóch osób)"
               className={`p-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition ${
@@ -1902,11 +2329,14 @@ export default function App() {
             <Sparkles className="w-10 h-10 text-amber-400 mx-auto mb-3" />
             <h2 className="text-xl font-bold mb-2">Twoja biblioteka jest jeszcze pusta</h2>
             <p className="text-slate-400 text-sm max-w-md mx-auto mb-5">
-              Załaduj przykładową listę z Excela lub wyszukaj pierwszy film/serial w bazie TMDB (z plakatami i odcinkami).
+              Załaduj przykładową listę, zaimportuj plik CSV/JSON lub wyszukaj pierwszy film/serial w bazie TMDB.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-3">
               <button onClick={loadSampleData} className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-5 py-2.5 rounded-xl transition">
                 Załaduj przykładową listę
+              </button>
+              <button onClick={() => setShowBackupModal(true)} className="bg-slate-800 hover:bg-slate-700 text-white font-semibold px-5 py-2.5 rounded-xl transition flex items-center gap-2">
+                <Upload className="w-4 h-4 text-emerald-400" /> Importuj CSV / JSON
               </button>
               <button onClick={() => setShowTMDBModal(true)} className="bg-slate-800 hover:bg-slate-700 text-white font-semibold px-5 py-2.5 rounded-xl transition flex items-center gap-2">
                 <Search className="w-4 h-4 text-blue-400" /> Wyszukaj w TMDB
@@ -1946,13 +2376,20 @@ export default function App() {
                   {continueWatching.map((s) => (
                     <div key={s.id} className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0">
-                        {s.posterUrl ? (
-                          <img src={s.posterUrl} alt={s.title} className="w-11 h-16 object-cover rounded-lg shrink-0" />
-                        ) : (
-                          <div className="w-11 h-16 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
-                            <Tv className="w-4 h-4 text-slate-500" />
-                          </div>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => openTitleCard(s, 'series')}
+                          title="Otwórz pełną kartę tytułu (obsada i gdzie obejrzeć)"
+                          className="shrink-0 hover:opacity-85 transition"
+                        >
+                          {s.posterUrl ? (
+                            <img src={s.posterUrl} alt={s.title} className="w-11 h-16 object-cover rounded-lg" />
+                          ) : (
+                            <div className="w-11 h-16 bg-slate-800 rounded-lg flex items-center justify-center">
+                              <Tv className="w-4 h-4 text-slate-500" />
+                            </div>
+                          )}
+                        </button>
                         <div className="min-w-0">
                           <p className="font-semibold text-sm truncate">{s.title}</p>
                           <p className="text-xs text-slate-400 mt-0.5">
@@ -2005,6 +2442,24 @@ export default function App() {
                   </button>
                 ))}
               </div>
+              {allUsedTags.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-slate-400 flex items-center gap-1 mr-1">
+                    <Tag className="w-3.5 h-3.5" /> Kolekcja / Tag:
+                  </span>
+                  {['Wszystkie', ...allUsedTags].map((t) => (
+                    <button
+                      key={t}
+                      onClick={() => setTagFilter(t)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                        tagFilter === t ? 'bg-violet-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-white'
+                      }`}
+                    >
+                      {t === 'Wszystkie' ? 'Wszystkie' : `#${t}`}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* TABELA POSTĘP SERIALI */}
@@ -2031,7 +2486,15 @@ export default function App() {
                       const st = getSeriesStats(s);
                       return (
                         <tr key={s.id} className="hover:bg-slate-800/40 transition">
-                          <td className="px-5 py-3 font-medium">{s.title}</td>
+                          <td className="px-5 py-3 font-medium">
+                            <button
+                              type="button"
+                              onClick={() => openTitleCard(s, 'series')}
+                              className="hover:text-emerald-400 transition text-left"
+                            >
+                              {s.title}
+                            </button>
+                          </td>
                           <td className="px-4 py-3 text-slate-400">{s.platform}</td>
                           <td className="px-4 py-3 text-slate-300">{st.watched} / {st.total}</td>
                           <td className="px-4 py-3">
@@ -2204,6 +2667,25 @@ export default function App() {
               </button>
             </div>
 
+            {allUsedTags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs text-slate-400 flex items-center gap-1 mr-1">
+                  <Tag className="w-3.5 h-3.5" /> Tagi:
+                </span>
+                {['Wszystkie', ...allUsedTags].map((t) => (
+                  <button
+                    key={t}
+                    onClick={() => setTagFilter(t)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                      tagFilter === t ? 'bg-violet-600 text-white' : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {t === 'Wszystkie' ? 'Wszystkie' : `#${t}`}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="space-y-3">
               {filteredSeries.map((s) => {
                 const st = getSeriesStats(s);
@@ -2211,6 +2693,7 @@ export default function App() {
                 const seasons = [...new Set((s.episodes || []).map((e) => e.season))].sort((a, b) => a - b);
                 const votes = Array.isArray(s.votes) ? s.votes : [];
                 const voted = votes.includes(user.uid);
+                const tags = Array.isArray(s.tags) ? s.tags : [];
 
                 return (
                   <div key={s.id} className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
@@ -2219,25 +2702,49 @@ export default function App() {
                       className="p-4 flex flex-wrap items-center justify-between gap-4 cursor-pointer hover:bg-slate-800/40 transition"
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
-                        {s.posterUrl ? (
-                          <img src={s.posterUrl} alt={s.title} className="w-12 h-16 object-cover rounded-lg shrink-0 shadow" />
-                        ) : (
-                          <div className="w-12 h-16 bg-slate-800 rounded-lg flex items-center justify-center shrink-0">
-                            <Tv className="w-5 h-5 text-slate-500" />
-                          </div>
-                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openTitleCard(s, 'series');
+                          }}
+                          title="Kliknij plakat, aby otworzyć pełną kartę (obsada i gdzie obejrzeć)"
+                          className="shrink-0 group relative"
+                        >
+                          {s.posterUrl ? (
+                            <img src={s.posterUrl} alt={s.title} className="w-12 h-16 object-cover rounded-lg shadow group-hover:ring-2 group-hover:ring-emerald-400 transition" />
+                          ) : (
+                            <div className="w-12 h-16 bg-slate-800 rounded-lg flex items-center justify-center group-hover:ring-2 group-hover:ring-emerald-400 transition">
+                              <Tv className="w-5 h-5 text-slate-500" />
+                            </div>
+                          )}
+                        </button>
                         <div className="min-w-0">
                           <h3 className="font-bold text-base truncate">{s.title}</h3>
                           <p className="text-xs text-slate-400">
                             {s.platform} • {s.category} • {st.watched}/{st.total} odc. ({st.progress}%)
                           </p>
-                          <div className="w-36 h-1.5 bg-slate-800 rounded-full mt-1.5 overflow-hidden">
-                            <div className="h-full bg-emerald-500" style={{ width: `${st.progress}%` }} />
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                            <div className="w-28 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                              <div className="h-full bg-emerald-500" style={{ width: `${st.progress}%` }} />
+                            </div>
+                            {tags.map((t) => (
+                              <span key={t} className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30">
+                                #{t}
+                              </span>
+                            ))}
                           </div>
                         </div>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          onClick={() => openTitleCard(s, 'series')}
+                          title="Pełna karta tytułu (obsada + gdzie obejrzeć)"
+                          className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg transition"
+                        >
+                          <Info className="w-4 h-4" />
+                        </button>
                         {roomCode && (
                           <button
                             onClick={() => toggleVote('series', s)}
@@ -2289,6 +2796,64 @@ export default function App() {
                     {isOpen && (
                       <div className="border-t border-slate-800 bg-slate-950/60 p-4 sm:p-5 space-y-4">
                         {s.notes && <p className="text-xs text-slate-400 italic">{s.notes}</p>}
+
+                        {/* TAGI / KOLEKCJE SERIALU */}
+                        <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/70 border border-slate-800 rounded-xl p-2.5">
+                          <span className="text-[11px] text-slate-400 flex items-center gap-1 mr-1">
+                            <Tag className="w-3 h-3" /> Tagi:
+                          </span>
+                          {SUGGESTED_TAGS.map((t) => {
+                            const active = tags.includes(t);
+                            return (
+                              <button
+                                key={t}
+                                type="button"
+                                onClick={() => toggleTagOnItem('series', s, t)}
+                                className={`text-[11px] px-2 py-0.5 rounded-md border transition ${
+                                  active
+                                    ? 'bg-violet-600/30 border-violet-500 text-violet-200'
+                                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {active ? '✓ ' : '+ '}
+                                {t}
+                              </button>
+                            );
+                          })}
+                          {tags
+                            .filter((t) => !SUGGESTED_TAGS.includes(t))
+                            .map((t) => (
+                              <button
+                                key={t}
+                                type="button"
+                                onClick={() => toggleTagOnItem('series', s, t)}
+                                className="text-[11px] px-2 py-0.5 rounded-md border bg-violet-600/30 border-violet-500 text-violet-200"
+                              >
+                                × {t}
+                              </button>
+                            ))}
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const val = (inlineTagInputs[s.id] || '').trim();
+                              if (!val) return;
+                              addCustomTagToItem('series', s, val);
+                              setInlineTagInputs((prev) => ({ ...prev, [s.id]: '' }));
+                            }}
+                            className="inline-flex items-center gap-1 ml-auto"
+                          >
+                            <input
+                              type="text"
+                              placeholder="Własny tag..."
+                              value={inlineTagInputs[s.id] || ''}
+                              onChange={(e) => setInlineTagInputs((prev) => ({ ...prev, [s.id]: e.target.value }))}
+                              className="w-28 bg-slate-950 border border-slate-800 rounded-md px-2 py-0.5 text-[11px] focus:outline-none focus:border-violet-500"
+                            />
+                            <button type="submit" className="text-[11px] bg-violet-600 hover:bg-violet-500 text-white px-2 py-0.5 rounded-md">
+                              +
+                            </button>
+                          </form>
+                        </div>
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap gap-2">
@@ -2375,31 +2940,79 @@ export default function App() {
               </button>
             </div>
 
+            {allUsedTags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs text-slate-400 flex items-center gap-1 mr-1">
+                  <Tag className="w-3.5 h-3.5" /> Tagi:
+                </span>
+                {['Wszystkie', ...allUsedTags].map((t) => (
+                  <button
+                    key={t}
+                    onClick={() => setTagFilter(t)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                      tagFilter === t ? 'bg-violet-600 text-white' : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {t === 'Wszystkie' ? 'Wszystkie' : `#${t}`}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredMovies.map((m) => {
                 const votes = Array.isArray(m.votes) ? m.votes : [];
                 const voted = votes.includes(user.uid);
+                const tags = Array.isArray(m.tags) ? m.tags : [];
                 return (
                   <div key={m.id} className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden flex flex-col justify-between">
                     <div className="p-4 flex gap-3">
-                      {m.posterUrl ? (
-                        <img src={m.posterUrl} alt={m.title} className="w-20 h-28 object-cover rounded-xl shrink-0 shadow" />
-                      ) : (
-                        <div className="w-20 h-28 bg-slate-800 rounded-xl flex items-center justify-center shrink-0">
-                          <Film className="w-6 h-6 text-slate-500" />
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => openTitleCard(m, 'movies')}
+                        title="Kliknij plakat, aby otworzyć pełną kartę (obsada i gdzie wypożyczyć)"
+                        className="shrink-0 group"
+                      >
+                        {m.posterUrl ? (
+                          <img src={m.posterUrl} alt={m.title} className="w-20 h-28 object-cover rounded-xl shadow group-hover:ring-2 group-hover:ring-emerald-400 transition" />
+                        ) : (
+                          <div className="w-20 h-28 bg-slate-800 rounded-xl flex items-center justify-center group-hover:ring-2 group-hover:ring-emerald-400 transition">
+                            <Film className="w-6 h-6 text-slate-500" />
+                          </div>
+                        )}
+                      </button>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-start justify-between gap-2">
-                          <h3 className="font-bold text-sm leading-snug">{m.title}</h3>
-                          <button onClick={() => deleteMovie(m.id)} className="text-slate-500 hover:text-rose-400 transition">
+                          <button
+                            type="button"
+                            onClick={() => openTitleCard(m, 'movies')}
+                            className="font-bold text-sm leading-snug text-left hover:text-emerald-400 transition"
+                          >
+                            {m.title}
+                          </button>
+                          <button onClick={() => deleteMovie(m.id)} className="text-slate-500 hover:text-rose-400 transition shrink-0">
                             <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
                         <p className="text-xs text-slate-400 mt-1">
                           {m.platform} • {m.category} • {m.releaseYear} • {m.duration} min
                         </p>
-                        {m.notes && <p className="text-[11px] text-slate-400 mt-1.5 line-clamp-3">{m.notes}</p>}
+                        {m.notes && <p className="text-[11px] text-slate-400 mt-1.5 line-clamp-2">{m.notes}</p>}
+                        {tags.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-2">
+                            {tags.map((t) => (
+                              <button
+                                key={t}
+                                type="button"
+                                onClick={() => toggleTagOnItem('movies', m, t)}
+                                title="Kliknij, aby usunąć tag"
+                                className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30 hover:bg-rose-500/20 hover:text-rose-200 transition"
+                              >
+                                #{t}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -2415,6 +3028,13 @@ export default function App() {
                       </button>
 
                       <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => openTitleCard(m, 'movies')}
+                          title="Obsada, gdzie wypożyczyć i tagi"
+                          className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg transition"
+                        >
+                          <Info className="w-3.5 h-3.5" />
+                        </button>
                         {roomCode && (
                           <button
                             onClick={() => toggleVote('movies', m)}
@@ -2452,7 +3072,6 @@ export default function App() {
         {/* --- ZAKŁADKA: WIECZÓR (REKOMENDACJE TMDB + FILMOWY TINDER + LOSOWANIE) --- */}
         {activeTab === 'tonight' && (
           <div className="space-y-5">
-            {/* PRZEŁĄCZNIK PODZAKŁADEK */}
             <div className="flex flex-wrap gap-2 bg-slate-900 p-1.5 rounded-2xl border border-slate-800 w-fit">
               <button
                 onClick={() => setTonightSubTab('recs')}
@@ -2485,7 +3104,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* PODZAKŁADKA 1: POLECANE TMDB */}
             {tonightSubTab === 'recs' && (
               <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
                 <div className="flex items-center gap-2">
@@ -2618,7 +3236,6 @@ export default function App() {
               </section>
             )}
 
-            {/* PODZAKŁADKA 2: FILMOWY TINDER (TRYB WSPÓLNY RAZEM) */}
             {tonightSubTab === 'tinder' && (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
@@ -2735,7 +3352,6 @@ export default function App() {
                   )}
                 </section>
 
-                {/* LISTA MATCHY */}
                 <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
                   <div className="flex items-center justify-between">
                     <h2 className="text-lg font-bold flex items-center gap-2">
@@ -2786,7 +3402,6 @@ export default function App() {
               </div>
             )}
 
-            {/* PODZAKŁADKA 3: LOSOWANIE WIECZORNE */}
             {tonightSubTab === 'random' && (
               <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 max-w-2xl">
                 <div className="flex items-center gap-2">
@@ -2928,6 +3543,305 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* --- MODAL: PEŁNA KARTA TYTUŁU (OBSADA + GDZIE OBEJRZEĆ/WYPOŻYCZYĆ + TAGI) --- */}
+      {titleCardState && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="sticky top-0 z-10 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-6 py-4 flex items-center justify-between">
+              <h2 className="text-lg font-bold truncate pr-4">
+                {titleCardState.data?.title || titleCardState.item.title}
+              </h2>
+              <button onClick={() => setTitleCardState(null)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-6">
+              {titleCardState.loading ? (
+                <div className="py-12 flex flex-col items-center justify-center gap-3 text-slate-400 text-sm">
+                  <Loader2 className="w-8 h-8 animate-spin text-emerald-400" />
+                  Pobieram obsadę i dostępność VOD w Polsce z TMDB...
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-col sm:flex-row gap-5">
+                    {(titleCardState.data?.posterUrl || titleCardState.item.posterUrl) ? (
+                      <img
+                        src={titleCardState.data?.posterUrl || titleCardState.item.posterUrl}
+                        alt={titleCardState.item.title}
+                        className="w-32 h-48 object-cover rounded-xl shadow-lg shrink-0 mx-auto sm:mx-0"
+                      />
+                    ) : (
+                      <div className="w-32 h-48 bg-slate-800 rounded-xl flex items-center justify-center shrink-0 mx-auto sm:mx-0">
+                        <Film className="w-8 h-8 text-slate-500" />
+                      </div>
+                    )}
+
+                    <div className="space-y-2.5 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold">
+                          {titleCardState.mediaType === 'tv' ? 'Serial' : 'Film'}
+                        </span>
+                        {titleCardState.data?.releaseYear && (
+                          <span className="text-slate-400">{titleCardState.data.releaseYear}</span>
+                        )}
+                        {titleCardState.data?.runtimeInfo && (
+                          <span className="text-slate-400">• {titleCardState.data.runtimeInfo}</span>
+                        )}
+                        {titleCardState.data?.voteAverage > 0 && (
+                          <span className="text-amber-400 font-semibold">★ {titleCardState.data.voteAverage} (TMDB)</span>
+                        )}
+                      </div>
+
+                      {titleCardState.data?.tagline && (
+                        <p className="text-xs italic text-slate-400">„{titleCardState.data.tagline}”</p>
+                      )}
+
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        {titleCardState.data?.overview || titleCardState.item.notes || 'Brak opisu.'}
+                      </p>
+
+                      {titleCardState.error && (
+                        <p className="text-xs text-rose-400">{titleCardState.error}</p>
+                      )}
+
+                      {(titleCardState.data?.trailerUrl || titleCardState.item.trailerUrl) && (
+                        <a
+                          href={titleCardState.data?.trailerUrl || titleCardState.item.trailerUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-2 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 text-xs font-semibold px-3.5 py-2 rounded-xl transition"
+                        >
+                          <Play className="w-3.5 h-3.5" /> Obejrzyj zwiastun na YouTube
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  {titleCardState.data?.providersPL && (
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                          Gdzie obejrzeć w Polsce (TMDB / JustWatch)
+                        </h3>
+                        {titleCardState.data.providersPL.link && (
+                          <a
+                            href={titleCardState.data.providersPL.link}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-[11px] text-blue-400 hover:underline flex items-center gap-1"
+                          >
+                            Szczegóły <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+
+                      {titleCardState.data.providersPL.flatrate.length === 0 &&
+                      titleCardState.data.providersPL.rent.length === 0 &&
+                      titleCardState.data.providersPL.buy.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          Brak informacji o oficjalnej dostępności VOD w Polsce w bazie TMDB.
+                        </p>
+                      ) : (
+                        <div className="space-y-3">
+                          {titleCardState.data.providersPL.flatrate.length > 0 && (
+                            <div>
+                              <p className="text-[11px] text-slate-400 mb-1.5">W abonamencie:</p>
+                              <div className="flex flex-wrap gap-2">
+                                {titleCardState.data.providersPL.flatrate.map((p) => (
+                                  <div key={p.id} className="flex items-center gap-1.5 bg-slate-900 border border-emerald-500/30 rounded-lg px-2 py-1 text-xs">
+                                    {p.logoUrl && <img src={p.logoUrl} alt={p.name} className="w-5 h-5 rounded" />}
+                                    <span>{p.name}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {titleCardState.data.providersPL.rent.length > 0 && (
+                            <div>
+                              <p className="text-[11px] text-slate-400 mb-1.5">Do wypożyczenia:</p>
+                              <div className="flex flex-wrap gap-2">
+                                {titleCardState.data.providersPL.rent.map((p) => (
+                                  <div key={p.id} className="flex items-center gap-1.5 bg-slate-900 border border-amber-500/30 rounded-lg px-2 py-1 text-xs">
+                                    {p.logoUrl && <img src={p.logoUrl} alt={p.name} className="w-5 h-5 rounded" />}
+                                    <span>{p.name}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {titleCardState.data.providersPL.buy.length > 0 && (
+                            <div>
+                              <p className="text-[11px] text-slate-400 mb-1.5">Do kupienia:</p>
+                              <div className="flex flex-wrap gap-2">
+                                {titleCardState.data.providersPL.buy.map((p) => (
+                                  <div key={p.id} className="flex items-center gap-1.5 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                                    {p.logoUrl && <img src={p.logoUrl} alt={p.name} className="w-5 h-5 rounded" />}
+                                    <span>{p.name}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {titleCardState.data?.cast?.length > 0 && (
+                    <div className="space-y-2.5">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">Główna obsada</h3>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                        {titleCardState.data.cast.map((actor) => (
+                          <div key={actor.id} className="bg-slate-950 border border-slate-800 rounded-xl p-2 flex items-center gap-2.5">
+                            {actor.profileUrl ? (
+                              <img src={actor.profileUrl} alt={actor.name} className="w-10 h-10 object-cover rounded-full shrink-0" />
+                            ) : (
+                              <div className="w-10 h-10 rounded-full bg-slate-800 flex items-center justify-center shrink-0 text-xs font-bold text-slate-400">
+                                {actor.name.slice(0, 1)}
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold truncate">{actor.name}</p>
+                              <p className="text-[10px] text-slate-400 truncate">{actor.character}</p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-violet-400 flex items-center gap-1.5">
+                      <Tag className="w-3.5 h-3.5" /> Twoje kolekcje / tagi
+                    </h3>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SUGGESTED_TAGS.map((t) => {
+                        const active = (titleCardState.item.tags || []).includes(t);
+                        return (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => toggleTagOnItem(titleCardState.colName, titleCardState.item, t)}
+                            className={`text-xs px-2.5 py-1 rounded-lg border transition ${
+                              active
+                                ? 'bg-violet-600/30 border-violet-500 text-violet-200'
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {active ? '✓ ' : '+ '}
+                            {t}
+                          </button>
+                        );
+                      })}
+                      {(titleCardState.item.tags || [])
+                        .filter((t) => !SUGGESTED_TAGS.includes(t))
+                        .map((t) => (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => toggleTagOnItem(titleCardState.colName, titleCardState.item, t)}
+                            className="text-xs px-2.5 py-1 rounded-lg border bg-violet-600/30 border-violet-500 text-violet-200"
+                          >
+                            × {t}
+                          </button>
+                        ))}
+                    </div>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!customTagInput.trim()) return;
+                        addCustomTagToItem(titleCardState.colName, titleCardState.item, customTagInput);
+                        setCustomTagInput('');
+                      }}
+                      className="flex gap-2"
+                    >
+                      <input
+                        type="text"
+                        placeholder="Wpisz własny tag (np. Jesienne wieczory)..."
+                        value={customTagInput}
+                        onChange={(e) => setCustomTagInput(e.target.value)}
+                        className="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-violet-500"
+                      />
+                      <button type="submit" className="bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold px-4 py-2 rounded-xl transition">
+                        Dodaj tag
+                      </button>
+                    </form>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- MODAL: IMPORT / EKSPORT BIBLIOTEKI (JSON / CSV) --- */}
+      {showBackupModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold flex items-center gap-2">
+                <Database className="w-5 h-5 text-emerald-400" /> Import / Eksport biblioteki
+              </h2>
+              <button onClick={() => setShowBackupModal(false)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <p className="text-xs font-bold uppercase tracking-wider text-slate-400">Eksport (Kopia zapasowa)</p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  onClick={handleExportJSON}
+                  className="bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-emerald-500/50 rounded-xl p-3.5 text-left space-y-1 transition"
+                >
+                  <div className="flex items-center gap-1.5 text-emerald-400 font-semibold text-sm">
+                    <Download className="w-4 h-4" /> Pełny JSON
+                  </div>
+                  <p className="text-[11px] text-slate-400">Wszystkie odcinki, oceny, tagi i planer.</p>
+                </button>
+                <button
+                  onClick={handleExportCSV}
+                  className="bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-blue-500/50 rounded-xl p-3.5 text-left space-y-1 transition"
+                >
+                  <div className="flex items-center gap-1.5 text-blue-400 font-semibold text-sm">
+                    <Download className="w-4 h-4" /> Excel (CSV)
+                  </div>
+                  <p className="text-[11px] text-slate-400">Tabela do otwarcia w Excelu / Sheets.</p>
+                </button>
+              </div>
+            </div>
+
+            <div className="border-t border-slate-800 pt-4 space-y-2.5">
+              <p className="text-xs font-bold uppercase tracking-wider text-slate-400">Import z pliku (.json lub .csv)</p>
+              <p className="text-xs text-slate-400">
+                Możesz wgrać wcześniej pobraną kopię <strong>.json</strong> albo plik <strong>.csv</strong> z Excela (wymagana kolumna <em>Tytuł</em>; opcjonalnie <em>Typ, Platforma, Kategoria, Status, Ocena, Tagi</em>). Duplikaty zostaną pominięte.
+              </p>
+              <label className="w-full cursor-pointer bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 font-semibold py-3 rounded-xl text-sm flex items-center justify-center gap-2 transition">
+                {importLoading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" /> Importuję dane...
+                  </>
+                ) : (
+                  <>
+                    <Upload className="w-4 h-4" /> Wybierz plik JSON lub CSV
+                  </>
+                )}
+                <input
+                  type="file"
+                  accept=".json,.csv,.txt"
+                  disabled={importLoading}
+                  onChange={handleImportFile}
+                  className="hidden"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* --- MODAL: MAMY MATCH! (TINDER) --- */}
       {tinderMatchModal && (
@@ -3092,7 +4006,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* CZĘŚĆ 1: OFICJALNY STATUS TMDB */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
               <span className="text-[10px] uppercase font-bold tracking-wider text-emerald-400">Oficjalny status (TMDB)</span>
               <p className="font-bold text-slate-100 text-sm">{seasonCheckResult.headline}</p>
@@ -3102,7 +4015,6 @@ export default function App() {
               )}
             </div>
 
-            {/* CZĘŚĆ 2: NEWSY Z SIECI (AI + CACHE W FIRESTORE) */}
             <div className="bg-slate-950 border border-blue-800/50 rounded-xl p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] uppercase font-bold tracking-wider text-blue-400 flex items-center gap-1">
